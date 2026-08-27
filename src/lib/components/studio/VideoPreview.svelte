@@ -997,7 +997,9 @@
 					]
 				});
 				if (!selected || Array.isArray(selected)) return;
-				const ok = await projectStore.setVideoFromPath(selected);
+				const ok = await projectStore.setVideoFromPath(selected, {
+					onStatus: (msg) => dndStore.flash(msg)
+				});
 				if (ok) {
 					tempoStore.syncFromProject();
 					const name = selected.split(/[/\\]/).pop() || 'video';
@@ -1013,13 +1015,15 @@
 		fileInput?.click();
 	}
 
-	function loadVideoFile(file: File | undefined | null) {
+	async function loadVideoFile(file: File | undefined | null) {
 		if (!file) return;
 		if (classifyMediaFile(file) !== 'video') {
 			dndStore.flash('Please choose a video file');
 			return;
 		}
-		const ok = projectStore.setVideoFromFile(file);
+		const ok = await projectStore.openVideoFile(file, {
+			onStatus: (msg) => dndStore.flash(msg)
+		});
 		if (ok) {
 			tempoStore.syncFromProject();
 			dndStore.flash(`Loaded ${file.name}`);
@@ -1028,7 +1032,7 @@
 
 	function onFileInputChange(e: Event) {
 		const input = e.currentTarget as HTMLInputElement;
-		loadVideoFile(input.files?.[0]);
+		void loadVideoFile(input.files?.[0]);
 		input.value = '';
 	}
 
@@ -1069,7 +1073,7 @@
 			dndStore.flash('Drop a video file here');
 			return;
 		}
-		loadVideoFile(video);
+		void loadVideoFile(video);
 	}
 </script>
 

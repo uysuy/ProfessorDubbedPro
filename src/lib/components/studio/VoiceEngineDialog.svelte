@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+	import { invoke } from '@tauri-apps/api/core';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
 	import { Label } from '$lib/components/ui/label/index.js';
@@ -18,11 +18,12 @@
 		matchVoxcpmVoiceToGender,
 		voxcpmVoicesForGender
 	} from '$lib/tts/voxcpm-voices';
-	import { previewVoxcpmVoice, stopVoicePreview, clearLastVoxcpmPreviewPath, getLastVoxcpmPreviewPath } from '$lib/tts/voice-preview';
+	import { previewVoxcpmVoice, previewWavFile, stopVoicePreview, clearLastVoxcpmPreviewPath, getLastVoxcpmPreviewPath } from '$lib/tts/voice-preview';
 	import { voiceMatchesEngine } from '$lib/tts/voice-engine';
 	import { isTauriRuntime } from '$lib/utils/platform';
 	import { LoaderCircle, Lock, LockOpen, Play, SkipForward, Trash2 } from '@lucide/svelte';
 	import type { SpeakerVoiceProfile } from '$lib/types/project';
+	import type { SavedVoice } from '$lib/utils/voice-library';
 
 	const open = $derived(studioUi.voiceEngineOpen);
 	const engineId = $derived(preferencesStore.ttsEngine);
@@ -49,9 +50,10 @@
 	/** Manual speaker count (1–6). */
 	let speakerCount = $state(2);
 	let previewingId = $state<string | null>(null);
+	/** Library row preview key (`saved-…`) when playing a favorite WAV. */
+	let previewingSavedId = $state<string | null>(null);
 	/** Which speaker Preview / Next speaker act on. */
 	let focusedSpeakerId = $state<string | null>(null);
-	let lockPreviewAudio: HTMLAudioElement | null = null;
 
 	const speakerBank = $derived(projectStore.speakerBank);
 	const focusedSpeaker = $derived(
@@ -91,13 +93,18 @@
 	}
 
 	function stopLockAudio() {
-		if (!lockPreviewAudio) return;
-		try {
-			lockPreviewAudio.pause();
-		} catch {
-			/* ignore */
-		}
-		lockPreviewAudio = null;
+		/* reserved — lock preview now uses Web Audio via previewWavFile */
+	}
+
+	function canPreviewWithoutEngine(sp: SpeakerVoiceProfile | null | undefined): boolean {
+		return Boolean(sp?.locked && sp.refWavPath?.trim());
+	}
+
+	function previewDisabledFor(sp: SpeakerVoiceProfile | null | undefined): boolean {
+		if (!sp) return true;
+		if (previewingId != null || previewingSavedId != null) return true;
+		if (voxLoaded) return false;
+		return !canPreviewWithoutEngine(sp);
 	}
 
 	onMount(() => {
@@ -156,6 +163,7 @@
 			stopLockAudio();
 			stopVoicePreview();
 			previewingId = null;
+			previewingSavedId = null;
 		}
 	}
 
@@ -283,25 +291,20 @@
 			dndStore.flash('Set speakers first.');
 			return;
 		}
-		if (!voxLoaded) {
-			dndStore.flash('Start VoxCPM2 first, then Preview.');
+		const hasLockWav = canPreviewWithoutEngine(target);
+		if (!voxLoaded && !hasLockWav) {
+			dndStore.flash('Start VoxCPM2 first, then Preview — or apply a Saved voice to hear it without starting.');
 			return;
 		}
 		focusedSpeakerId = target.id;
 		stopLockAudio();
 		stopVoicePreview();
+		previewingSavedId = null;
 		previewingId = target.id;
 		try {
-			// Locked → hear the saved clone sample. Unlocked → hear the current preset.
-			if (target.locked && target.refWavPath) {
-				const url = convertFileSrc(target.refWavPath);
-				const audio = new Audio(url);
-				lockPreviewAudio = audio;
-				await audio.play();
-				await new Promise<void>((resolve) => {
-					audio.onended = () => resolve();
-					audio.onerror = () => resolve();
-				});
+			// Locked / saved clone → play the WAV directly (no engine needed).
+			if (hasLockWav) {
+				await previewWavFile(target.refWavPath, { voiceKey: `lock-${target.id}` });
 			} else {
 				await previewVoxcpmVoice(resolvePreviewVoiceId(target));
 			}
@@ -311,6 +314,26 @@
 		} finally {
 			if (previewingId === target.id) previewingId = null;
 			stopLockAudio();
+		}
+	}
+
+	async function onPreviewSaved(sv: SavedVoice) {
+		const path = sv.refWavPath?.trim();
+		if (!path) {
+			dndStore.flash('That saved voice has no audio file.');
+			return;
+		}
+		stopLockAudio();
+		stopVoicePreview();
+		previewingId = null;
+		previewingSavedId = sv.id;
+		try {
+			await previewWavFile(path, { voiceKey: `saved-${sv.id}` });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			dndStore.flash(msg || 'Could not preview saved voice');
+		} finally {
+			if (previewingSavedId === sv.id) previewingSavedId = null;
 		}
 	}
 
@@ -383,8 +406,8 @@
 		<Dialog.Header>
 			<Dialog.Title>Engine & Speakers</Dialog.Title>
 			<Dialog.Description>
-				Preview a preset, then Lock — we save the exact WAV you just heard (VoxCPM design voices
-				vary each run). Pick it later from Saved voices.
+				Preview a preset, then Lock — we save the exact WAV you just heard. Saved voices can be
+				previewed anytime (no Start needed); new presets need VoxCPM2 running.
 			</Dialog.Description>
 		</Dialog.Header>
 
@@ -507,7 +530,7 @@
 								size="sm"
 								variant="secondary"
 								class="h-7 gap-1 px-1.5 text-[10px]"
-								disabled={!focusedSpeaker || previewingId != null || !voxLoaded}
+								disabled={previewDisabledFor(focusedSpeaker)}
 								onclick={() => onPreview(focusedSpeaker)}
 							>
 								{#if previewingId && focusedSpeaker && previewingId === focusedSpeaker.id}
@@ -522,7 +545,7 @@
 								size="sm"
 								variant="outline"
 								class="h-7 gap-1 px-1.5 text-[10px]"
-								disabled={speakerBank.length < 2 || previewingId != null}
+								disabled={speakerBank.length < 2 || previewingId != null || previewingSavedId != null}
 								onclick={onNextSpeaker}
 							>
 								<SkipForward class="size-3" />
@@ -683,7 +706,7 @@
 											size="sm"
 											variant="ghost"
 											class="h-7 gap-1 px-1.5 text-[10px]"
-											disabled={previewing || locking || !voxLoaded}
+											disabled={previewDisabledFor(sp) || locking}
 											onclick={(e) => {
 												e.stopPropagation();
 												void onPreview(sp);
@@ -749,6 +772,20 @@
 											<Button
 												size="sm"
 												variant="ghost"
+												class="h-6 shrink-0 gap-0.5 px-1 text-muted-foreground"
+												title="Preview saved voice"
+												disabled={previewingId != null || previewingSavedId != null}
+												onclick={() => void onPreviewSaved(sv)}
+											>
+												{#if previewingSavedId === sv.id}
+													<LoaderCircle class="size-3 animate-spin" />
+												{:else}
+													<Play class="size-3" />
+												{/if}
+											</Button>
+											<Button
+												size="sm"
+												variant="ghost"
 												class="h-6 shrink-0 px-1 text-muted-foreground"
 												title="Remove from library"
 												onclick={() => onDeleteSaved(sv.id)}
@@ -768,12 +805,46 @@
 							to your library for next time.
 						</p>
 						{#if projectStore.savedVoices.length}
-							<p class="text-[10px] text-muted-foreground">
-								You already have {projectStore.savedVoices.length} saved voice{projectStore
-									.savedVoices.length === 1
-									? ''
-									: 's'} — Set speakers, then pick from Saved voices.
-							</p>
+							<div class="space-y-1 rounded-md border border-border/50 bg-muted/15 px-2 py-1.5">
+								<p class="text-[10px] font-medium text-foreground/80">
+									Library — Preview anytime, then Set speakers to apply
+								</p>
+								<ul class="max-h-28 space-y-0.5 overflow-auto">
+									{#each projectStore.savedVoices as sv (sv.id)}
+										<li class="flex items-center gap-1 text-[10px]">
+											<span class="min-w-0 flex-1 truncate"
+												>{sv.name}
+												<span class="text-muted-foreground">
+													· {genderLabel(sv.gender)} · {presetLabel(sv.voiceId)}</span
+												></span
+											>
+											<Button
+												size="sm"
+												variant="ghost"
+												class="h-6 shrink-0 gap-0.5 px-1 text-muted-foreground"
+												title="Preview saved voice"
+												disabled={previewingId != null || previewingSavedId != null}
+												onclick={() => void onPreviewSaved(sv)}
+											>
+												{#if previewingSavedId === sv.id}
+													<LoaderCircle class="size-3 animate-spin" />
+												{:else}
+													<Play class="size-3" />
+												{/if}
+											</Button>
+											<Button
+												size="sm"
+												variant="ghost"
+												class="h-6 shrink-0 px-1 text-muted-foreground"
+												title="Remove from library"
+												onclick={() => onDeleteSaved(sv.id)}
+											>
+												<Trash2 class="size-3" />
+											</Button>
+										</li>
+									{/each}
+								</ul>
+							</div>
 						{/if}
 					{/if}
 					{#if projectStore.speakersError}

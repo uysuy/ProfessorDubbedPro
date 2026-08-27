@@ -10,6 +10,7 @@ mod transcribe;
 mod translate;
 mod tts;
 mod tts_voxcpm;
+mod video_compat;
 
 /// reqwest + msedge-tts both use rustls. If aws-lc-rs and ring are both linked,
 /// rustls 0.23 panics unless a process-level CryptoProvider is installed first.
@@ -42,6 +43,8 @@ pub fn run() {
 			link_import::link_import_tools_status,
 			media_tempo::remaster_video_tempo,
 			media_tempo::cancel_video_tempo,
+			video_compat::ensure_web_compatible_video,
+			video_compat::cancel_video_compat,
 			tts::synthesize_speech,
 			tts::list_edge_voices,
 			tts::slice_audio,

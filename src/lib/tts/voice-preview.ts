@@ -128,6 +128,48 @@ async function playPreviewFile(
 }
 
 /**
+ * Play a locked / saved clone WAV (no TTS engine required).
+ */
+export async function previewWavFile(
+	filePath: string,
+	opts?: { voiceKey?: string; onStart?: () => void; onEnd?: () => void }
+): Promise<void> {
+	const path = filePath.trim();
+	if (!path) {
+		throw new Error('No saved voice audio file.');
+	}
+	const id = (opts?.voiceKey ?? path).trim() || path;
+	if (activeVoiceId === id) {
+		stopVoicePreview();
+		opts?.onEnd?.();
+		return;
+	}
+
+	stopVoicePreview();
+	const token = ++generation;
+	activeVoiceId = id;
+
+	try {
+		if (!isTauriRuntime()) {
+			throw new Error('Voice preview requires the desktop app (`pnpm tauri:dev`).');
+		}
+		await playPreviewFile(path, 1, token, opts);
+	} catch (err) {
+		if (token === generation) {
+			activeVoiceId = null;
+			opts?.onEnd?.();
+		}
+		const msg = err instanceof Error ? err.message : String(err);
+		if (/could not load preview audio/i.test(msg) || /failed to fetch/i.test(msg)) {
+			throw new Error(
+				'Saved voice file is missing or unreadable. Re-Lock the voice after Preview.'
+			);
+		}
+		throw err;
+	}
+}
+
+/**
  * Synthesize a short sample for `voiceId` (Edge short name) and play it.
  * Returns when playback finishes or is stopped.
  */

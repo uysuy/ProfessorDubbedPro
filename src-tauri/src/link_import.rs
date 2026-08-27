@@ -317,6 +317,28 @@ fn is_wetv_play_url(url: &str) -> bool {
 
 fn normalize_user_input(raw: &str) -> ResolvedInput {
 	let trimmed = raw.trim();
+
+	// Homepage / shelf scrape (yt-dlp cannot list most site roots).
+	{
+		let mut page: Option<&str> = None;
+		if let Some(rest) = trimmed.strip_prefix("sitecatalog:") {
+			page = Some(rest.trim());
+		} else if trimmed.len() > 12 && trimmed[..12].eq_ignore_ascii_case("sitecatalog:") {
+			page = Some(trimmed[12..].trim());
+		}
+		if let Some(page) = page.filter(|p| !p.is_empty()) {
+			let host = url_like::UrlLike::parse(page)
+				.and_then(|u| u.host().map(|h| h.to_string()))
+				.unwrap_or_else(|| "site".into());
+			return ResolvedInput {
+				kind: "site_catalog".into(),
+				site: host_registrable(&host),
+				query: page.to_string(),
+				display: page.to_string(),
+			};
+		}
+	}
+
 	if let Some(u) = url_like::UrlLike::parse(trimmed) {
 		let host = host_of(&u);
 		let mut site = classify_site(&host).to_string();
@@ -373,6 +395,42 @@ fn normalize_user_input(raw: &str) -> ResolvedInput {
 		};
 	}
 
+	// Explicit yt-dlp search prefixes (gallery / site dropdown)
+	{
+		let lower = trimmed.to_ascii_lowercase();
+		const PREFIXES: &[&str] = &[
+			"ytsearch",
+			"bilisearch",
+			"nicosearchdate",
+			"nicosearch",
+			"scsearch",
+			"gvsearch",
+			"yvsearch",
+			"rkfnsearch",
+			"prxseries",
+			"prxstories",
+		];
+		if let Some(prefix) = PREFIXES.iter().find(|p| lower.starts_with(*p)) {
+			let site = match *prefix {
+				"ytsearch" => "youtube",
+				"bilisearch" => "bilibili",
+				"nicosearch" | "nicosearchdate" => "nicovideo",
+				"scsearch" => "soundcloud",
+				"gvsearch" => "google_video",
+				"yvsearch" => "yahoo",
+				"rkfnsearch" => "rokfin",
+				"prxseries" | "prxstories" => "prx",
+				_ => "search",
+			};
+			return ResolvedInput {
+				kind: "search".into(),
+				site: site.into(),
+				query: trimmed.to_string(),
+				display: trimmed.to_string(),
+			};
+		}
+	}
+
 	// Bare YouTube id
 	if trimmed.len() == 11
 		&& trimmed
@@ -385,16 +443,6 @@ fn normalize_user_input(raw: &str) -> ResolvedInput {
 			site: "youtube".into(),
 			query: url.clone(),
 			display: url,
-		};
-	}
-
-	// Explicit ytsearchN:query (gallery pagination)
-	if trimmed.to_ascii_lowercase().starts_with("ytsearch") {
-		return ResolvedInput {
-			kind: "search".into(),
-			site: "youtube".into(),
-			query: trimmed.to_string(),
-			display: trimmed.to_string(),
 		};
 	}
 
@@ -516,16 +564,16 @@ fn candidate_from_json(v: &serde_json::Value, fallback_site: &str) -> Option<Med
 	let webpage_url = if webpage_url_raw.starts_with("http://") || webpage_url_raw.starts_with("https://")
 	{
 		if let Some((series, Some(ep))) = wetv_ids.as_ref() {
-			format!("https://wetv.vip/en/play/{series}/{ep}")
+			format!("https://wetv.vip/play/{series}/{ep}")
 		} else if let Some((series, None)) = wetv_ids.as_ref() {
-			format!("https://wetv.vip/en/play/{series}")
+			format!("https://wetv.vip/play/{series}")
 		} else {
 			webpage_url_raw
 		}
 	} else if fallback_site.contains("youtube") || webpage_url_raw.len() == 11 {
 		format!("https://www.youtube.com/watch?v={id}")
 	} else if fallback_site.contains("wetv") {
-		format!("https://wetv.vip/en/play/{id}")
+		format!("https://wetv.vip/play/{id}")
 	} else {
 		webpage_url_raw
 	};
@@ -692,6 +740,111 @@ fn resolve_wetv_channel(app: &AppHandle, channel_url: &str) -> Result<ResolveRes
 	})
 }
 
+fn friendly_download_error(raw_err: &str, url: &str) -> String {
+	let e = raw_err.trim();
+	let lower = e.to_lowercase();
+	let site = classify_site(
+		url_like::UrlLike::parse(url)
+			.map(|u| host_of(&u))
+			.as_deref()
+			.unwrap_or(""),
+	);
+
+	if lower.contains("unsupported url") {
+		return format!(
+			"This page is not a downloadable video URL for yt-dlp.\n{e}\n\nOpen episodes and pick a single episode, or paste a direct play link."
+		);
+	}
+	if lower.contains("drm") || lower.contains("widevine") || lower.contains("only images") {
+		return format!(
+			"This video looks DRM-protected and cannot be downloaded with yt-dlp.\n{e}"
+		);
+	}
+	if lower.contains("geo") || lower.contains("not available in your") || lower.contains("region")
+	{
+		return format!(
+			"This video is blocked in your region.\n{e}\n\nTry another title, or a VPN if you have rights to watch it."
+		);
+	}
+	if lower.contains("login") || lower.contains("sign in") || lower.contains("cookie")
+		|| lower.contains("premium") || lower.contains("vip")
+	{
+		return format!(
+			"This video needs a logged-in / VIP session.\n{e}\n\nFree episodes usually still work — try another EP, or export browser cookies for yt-dlp."
+		);
+	}
+	if lower.contains("timed out") || lower.contains("timeout") || lower.contains("connection")
+		|| lower.contains("network") || lower.contains("temporarily")
+	{
+		return format!(
+			"Network glitch while downloading.\n{e}\n\nClick Download & open again — WeTV CDNs fail intermittently."
+		);
+	}
+	if site == "wetv" || lower.contains("wetv") {
+		return format!(
+			"{e}\n\nWeTV tips:\n• Use a single episode URL (…/play/SERIES/EPISODE), not the series page.\n• Some titles are VIP/DRM-only and cannot be scraped.\n• Retry once — WeTV stream tokens often expire or flake."
+		);
+	}
+	if e.is_empty() {
+		"Download failed. Check the URL, your network, and that the content is available.".into()
+	} else {
+		format!("Download failed.\n{e}")
+	}
+}
+
+/// Keep only the last ERROR / useful lines from yt-dlp stderr.
+fn summarize_ytdlp_log(log: &str) -> String {
+	let mut errors: Vec<&str> = Vec::new();
+	for line in log.lines() {
+		let t = line.trim();
+		if t.is_empty() {
+			continue;
+		}
+		if t.starts_with("ERROR:")
+			|| t.starts_with("error:")
+			|| t.contains("Unable to download")
+			|| t.contains("HTTP Error")
+			|| t.contains("Unsupported URL")
+		{
+			errors.push(t.trim_start_matches("ERROR:").trim_start_matches("error:").trim());
+		}
+	}
+	if !errors.is_empty() {
+		return errors
+			.iter()
+			.rev()
+			.take(3)
+			.cloned()
+			.collect::<Vec<_>>()
+			.into_iter()
+			.rev()
+			.collect::<Vec<_>>()
+			.join("\n");
+	}
+	// Fall back to last non-debug lines
+	let mut tail: Vec<&str> = log
+		.lines()
+		.map(str::trim)
+		.filter(|l| !l.is_empty() && !l.starts_with("[debug]"))
+		.collect();
+	if tail.len() > 6 {
+		tail = tail.split_off(tail.len() - 6);
+	}
+	tail.join("\n")
+}
+
+fn is_wetv_series_only_url(url: &str) -> bool {
+	matches!(wetv_ids_from_play_url(url), Some((_, None)))
+}
+
+fn normalize_wetv_download_url(url: &str) -> String {
+	if let Some((series, Some(ep))) = wetv_ids_from_play_url(url) {
+		// Locale-less play URLs match what yt-dlp's wetv extractor expects most reliably.
+		return format!("https://wetv.vip/play/{series}/{ep}");
+	}
+	url.to_string()
+}
+
 fn friendly_resolve_error(raw_err: &str, input: &ResolvedInput) -> String {
 	let e = raw_err.trim();
 	if input.site == "wetv" || e.to_lowercase().contains("wetv") {
@@ -701,7 +854,7 @@ fn friendly_resolve_error(raw_err: &str, input: &ResolvedInput) -> String {
 	}
 	if e.contains("Unsupported URL") {
 		return format!(
-			"{e}\n\nThat page is not a supported media URL for yt-dlp.\nTry a direct video/series play link, or a search name."
+			"{e}\n\nThat page is not a supported media URL for yt-dlp.\nTry a direct video/series play link, or Browse the site homepage catalog."
 		);
 	}
 	if e.contains("Sign in to confirm") || e.contains("not a bot") {
@@ -710,6 +863,326 @@ fn friendly_resolve_error(raw_err: &str, input: &ResolvedInput) -> String {
 		);
 	}
 	format!("Could not resolve link.\n{e}")
+}
+
+fn decode_html_entities(s: &str) -> String {
+	s.replace("&amp;", "&")
+		.replace("&quot;", "\"")
+		.replace("&#39;", "'")
+		.replace("&lt;", "<")
+		.replace("&gt;", ">")
+		.replace("&nbsp;", " ")
+}
+
+fn absolutize_url(base: &str, href: &str) -> Option<String> {
+	let h = href.trim();
+	if h.is_empty() || h.starts_with('#') || h.starts_with("javascript:") {
+		return None;
+	}
+	if h.starts_with("http://") || h.starts_with("https://") {
+		return Some(h.to_string());
+	}
+	if h.starts_with("//") {
+		let scheme = if base.starts_with("https") {
+			"https:"
+		} else {
+			"http:"
+		};
+		return Some(format!("{scheme}{h}"));
+	}
+	let base_trimmed = base.trim_end_matches('/');
+	if let Some(u) = url_like::UrlLike::parse(base) {
+		let host = u.host().unwrap_or("");
+		let scheme = if base.starts_with("https") {
+			"https"
+		} else {
+			"http"
+		};
+		if h.starts_with('/') {
+			return Some(format!("{scheme}://{host}{h}"));
+		}
+		return Some(format!("{base_trimmed}/{h}"));
+	}
+	None
+}
+
+fn host_registrable(host: &str) -> String {
+	let h = host.trim_start_matches("www.").to_lowercase();
+	h
+}
+
+fn looks_like_video_path(path: &str) -> bool {
+	let p = path.to_lowercase();
+	if p.contains("login")
+		|| p.contains("register")
+		|| p.contains("signup")
+		|| p.contains("upload")
+		|| p.contains("about")
+		|| p.contains("help")
+		|| p.contains("privacy")
+		|| p.contains("terms")
+		|| p.ends_with(".css")
+		|| p.ends_with(".js")
+		|| p.ends_with(".jpg")
+		|| p.ends_with(".jpeg")
+		|| p.ends_with(".png")
+		|| p.ends_with(".gif")
+		|| p.ends_with(".svg")
+		|| p.ends_with(".webp")
+		|| p.ends_with(".ico")
+	{
+		return false;
+	}
+	p.contains("/v_")
+		|| p.contains("/watch")
+		|| p.contains("/video/")
+		|| p.contains("/videos/")
+		|| p.contains("/play/")
+		|| p.contains("/clip/")
+		|| p.contains("/shorts/")
+		|| p.contains("/embed/")
+		|| p.contains("/v/")
+		|| p.contains("vid=")
+		|| p.contains("video_id=")
+		|| p.contains("v=")
+		|| p.contains("/episode")
+		|| p.contains("/movie")
+		|| (p.contains(".html") && (p.contains("/v_") || p.contains("/u")))
+}
+
+fn strip_tags(s: &str) -> String {
+	let mut out = String::new();
+	let mut in_tag = false;
+	for ch in s.chars() {
+		match ch {
+			'<' => in_tag = true,
+			'>' => in_tag = false,
+			_ if !in_tag => out.push(ch),
+			_ => {}
+		}
+	}
+	decode_html_entities(out.trim())
+}
+
+fn same_site_host(reg: &str, page_reg: &str) -> bool {
+	if reg == page_reg {
+		return true;
+	}
+	if reg.ends_with(&format!(".{page_reg}")) || page_reg.ends_with(&format!(".{reg}")) {
+		return true;
+	}
+	let a: Vec<&str> = reg.split('.').collect();
+	let b: Vec<&str> = page_reg.split('.').collect();
+	a.len() >= 2
+		&& b.len() >= 2
+		&& a[a.len() - 2] == b[b.len() - 2]
+		&& a[a.len() - 1] == b[b.len() - 1]
+}
+
+fn push_catalog_entry(
+	entries: &mut Vec<MediaCandidate>,
+	seen: &mut std::collections::HashSet<String>,
+	final_url: &str,
+	page_reg: &str,
+	href: &str,
+	title_hint: Option<String>,
+	thumb_hint: Option<String>,
+) {
+	let Some(abs) = absolutize_url(final_url, &decode_html_entities(href)) else {
+		return;
+	};
+	let Some(u) = url_like::UrlLike::parse(&abs) else {
+		return;
+	};
+	let host = u.host().unwrap_or("").to_string();
+	if host.is_empty() {
+		return;
+	}
+	let reg = host_registrable(&host);
+	if !same_site_host(&reg, page_reg) {
+		return;
+	}
+	let path = abs.split('?').next().unwrap_or(&abs);
+	if !looks_like_video_path(path) {
+		return;
+	}
+	let key = abs.split('#').next().unwrap_or(&abs).to_string();
+	if !seen.insert(key.clone()) {
+		return;
+	}
+
+	let id = path
+		.rsplit('/')
+		.next()
+		.unwrap_or("vid")
+		.replace(".html", "")
+		.replace(".htm", "");
+	let title = title_hint
+		.filter(|t| t.len() > 1 && t.len() < 180)
+		.unwrap_or_else(|| id.clone());
+
+	entries.push(MediaCandidate {
+		id,
+		title,
+		duration_s: None,
+		webpage_url: key,
+		thumbnail: thumb_hint,
+		uploader: Some(page_reg.to_string()),
+		site: page_reg.to_string(),
+		kind: "video".into(),
+	});
+}
+
+/// Scrape a site homepage / category page for video links (yt-dlp cannot browse most site roots).
+fn resolve_site_catalog(app: &AppHandle, page_url: &str) -> Result<ResolveResult, String> {
+	emit_progress(app, "resolve", "Loading site catalog…", 12);
+	let client = reqwest::blocking::Client::builder()
+		.user_agent(
+			"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+		)
+		.redirect(reqwest::redirect::Policy::limited(8))
+		.timeout(std::time::Duration::from_secs(28))
+		.build()
+		.map_err(|e| format!("HTTP client error: {e}"))?;
+
+	let resp = client
+		.get(page_url)
+		.header("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8")
+		.send()
+		.map_err(|e| format!("Could not open {page_url}: {e}"))?;
+	if !resp.status().is_success() {
+		return Err(format!(
+			"Site catalog HTTP {} for {page_url}",
+			resp.status()
+		));
+	}
+	let final_url = resp.url().to_string();
+	let html = resp
+		.text()
+		.map_err(|e| format!("Could not read page HTML: {e}"))?;
+
+	emit_progress(app, "resolve", "Collecting video links…", 55);
+
+	let page_host = url_like::UrlLike::parse(&final_url)
+		.and_then(|u| u.host().map(|h| h.to_string()))
+		.unwrap_or_default();
+	let page_reg = host_registrable(&page_host);
+
+	let mut entries: Vec<MediaCandidate> = Vec::new();
+	let mut seen = std::collections::HashSet::<String>::new();
+
+	// Prefer full <a href>…</a> so we can pull title + thumbnail.
+	let re = regex::Regex::new(
+		r#"(?is)<a\s+[^>]*href\s*=\s*["']([^"']+)["']([^>]*)>(.*?)</a>"#,
+	)
+	.map_err(|e| format!("Catalog regex error: {e}"))?;
+	for caps in re.captures_iter(&html) {
+		if entries.len() >= 80 {
+			break;
+		}
+		let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+		let attrs = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+		let inner = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+		let title_attr = attr_value(attrs, "title");
+		let img_alt = {
+			let lower = inner.to_lowercase();
+			if let Some(idx) = lower.find("<img") {
+				attr_value(&inner[idx..], "alt").or_else(|| attr_value(&inner[idx..], "title"))
+			} else {
+				None
+			}
+		};
+		let thumb = {
+			let lower = inner.to_lowercase();
+			if let Some(idx) = lower.find("<img") {
+				attr_value(&inner[idx..], "src")
+					.or_else(|| attr_value(&inner[idx..], "data-src"))
+					.and_then(|s| absolutize_url(&final_url, &s))
+			} else {
+				None
+			}
+		};
+		let text = strip_tags(inner);
+		let title = title_attr
+			.filter(|t| t.len() > 1)
+			.or(img_alt.filter(|t| t.len() > 1))
+			.or_else(|| {
+				let t = text.trim();
+				if t.len() > 1 && t.len() < 180 {
+					Some(t.to_string())
+				} else {
+					None
+				}
+			});
+		push_catalog_entry(
+			&mut entries,
+			&mut seen,
+			&final_url,
+			&page_reg,
+			href,
+			title,
+			thumb,
+		);
+	}
+
+	// Fallback: bare href="…" attributes (JS shelves / incomplete markup).
+	if entries.len() < 8 {
+		let href_re = regex::Regex::new(r#"(?i)href\s*=\s*["']([^"']+)["']"#)
+			.map_err(|e| format!("Catalog href regex error: {e}"))?;
+		for caps in href_re.captures_iter(&html) {
+			if entries.len() >= 80 {
+				break;
+			}
+			let href = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+			push_catalog_entry(
+				&mut entries,
+				&mut seen,
+				&final_url,
+				&page_reg,
+				href,
+				None,
+				None,
+			);
+		}
+	}
+
+	if entries.is_empty() {
+		return Err(format!(
+			"No video links found on {page_url}.\nThis site may load its shelf with JavaScript only — paste a direct video URL, or try WeTV / YouTube categories."
+		));
+	}
+
+	emit_progress(
+		app,
+		"resolve",
+		&format!("Found {} titles on page", entries.len()),
+		100,
+	);
+
+	Ok(ResolveResult {
+		input: ResolvedInput {
+			kind: "site_catalog".into(),
+			site: page_reg,
+			query: page_url.to_string(),
+			display: page_url.to_string(),
+		},
+		entries,
+		list_label: "page titles".into(),
+	})
+}
+
+fn attr_value(chunk: &str, name: &str) -> Option<String> {
+	let lower = chunk.to_lowercase();
+	let key = format!("{name}=");
+	let idx = lower.find(&key)?;
+	let rest = &chunk[idx + key.len()..];
+	let rest = rest.trim_start();
+	let quote = rest.chars().next()?;
+	if quote == '"' || quote == '\'' {
+		let end = rest[1..].find(quote)?;
+		return Some(decode_html_entities(rest[1..1 + end].trim()));
+	}
+	None
 }
 
 fn youtube_id_from_url(url: &str) -> Option<String> {
@@ -910,6 +1383,9 @@ fn resolve_media_link_blocking(
 	if input.kind == "wetv_channel" {
 		return resolve_wetv_channel(app, &input.query);
 	}
+	if input.kind == "site_catalog" {
+		return resolve_site_catalog(app, &input.query);
+	}
 
 	let ytdlp = find_ytdlp(app)?;
 
@@ -1016,9 +1492,9 @@ fn resolve_media_link_blocking(
 						}
 					}
 					if !c.webpage_url.contains("/play/") || c.webpage_url.matches('/').count() < 5 {
-						c.webpage_url = format!("https://wetv.vip/en/play/{series_id}/{}", c.id);
+						c.webpage_url = format!("https://wetv.vip/play/{series_id}/{}", c.id);
 					} else if let Some((_, Some(ep))) = wetv_ids_from_play_url(&c.webpage_url) {
-						c.webpage_url = format!("https://wetv.vip/en/play/{series_id}/{ep}");
+						c.webpage_url = format!("https://wetv.vip/play/{series_id}/{ep}");
 						c.id = ep;
 					}
 					let ep_base = playlist_start.unwrap_or(1).saturating_sub(1) as usize;
@@ -1343,9 +1819,18 @@ fn download_media_link_blocking(
 	args: DownloadLinkArgs,
 ) -> Result<DownloadLinkResult, String> {
 	CANCEL.store(false, Ordering::SeqCst);
-	let url = args.url.trim();
+	let mut url = args.url.trim().to_string();
 	if url.is_empty() {
 		return Err("URL is empty.".into());
+	}
+	if is_wetv_series_only_url(&url) {
+		return Err(
+			"That WeTV link is a series page, not a single episode.\nOpen View episodes and pick EP1, EP2, … then Download & open."
+				.into(),
+		);
+	}
+	if url.to_lowercase().contains("wetv.vip") {
+		url = normalize_wetv_download_url(&url);
 	}
 
 	let ytdlp = find_ytdlp(&app)?;
@@ -1363,95 +1848,149 @@ fn download_media_link_blocking(
 	emit_progress(&app, "download", "Downloading…", 8);
 
 	let out_tmpl = work.join("%(title).80B [%(id)s].%(ext)s");
-	let mut cmd = Command::new(&ytdlp);
-	cmd.arg("--no-warnings")
-		.arg("--newline")
-		.arg("-f")
-		.arg("bv*+ba/b")
-		.arg("--merge-output-format")
-		.arg("mp4")
-		.arg("-o")
-		.arg(out_tmpl.to_string_lossy().as_ref())
-		.arg("--ffmpeg-location")
-		.arg(
-			ffmpeg
-				.parent()
-				.map(|p| p.to_string_lossy().to_string())
-				.unwrap_or_else(|| ffmpeg.to_string_lossy().to_string()),
-		);
-
 	let write_subs = args.write_subs.unwrap_or(true);
-	if write_subs {
-		cmd.args([
-			"--write-subs",
-			"--write-auto-subs",
-			"--sub-langs",
-			"zh.*,zh-Hans,zh-CN,zh,en.*,en",
-			"--convert-subs",
-			"srt",
-		]);
-	}
-	cmd.arg(url);
-	cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-	#[cfg(windows)]
-	{
-		use std::os::windows::process::CommandExt;
-		cmd.creation_flags(0x08000000);
-	}
+	let format_attempts: &[&str] = if url.to_lowercase().contains("wetv") {
+		// WeTV streams are flaky — try rich merge first, then a simpler progressive file.
+		&["bv*+ba/b", "b", "best"]
+	} else {
+		&["bv*+ba/b", "b/best"]
+	};
 
-	let mut child = cmd
-		.spawn()
-		.map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+	let mut last_err = String::new();
+	let mut downloaded_ok = false;
 
-	let stdout = child.stdout.take();
-	let stderr = child.stderr.take();
-	let app_c = app.clone();
-	let progress_thread = std::thread::spawn(move || {
-		let emit_line = |app: &AppHandle, l: &str| {
-			let l = l.trim();
-			if l.contains('%') {
-				if let Some(pct_str) = l.split_whitespace().find(|t| t.ends_with('%')) {
-					let num = pct_str.trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
-					let mapped = 8 + ((num / 100.0) * 55.0) as u32;
-					emit_progress(app, "download", l, mapped.min(65));
-				}
-			} else if l.starts_with("[Merger]") || l.starts_with("[ExtractAudio]") {
-				emit_progress(app, "download", l, 66);
-			}
-		};
-		// yt-dlp progress is usually on stderr
-		if let Some(err) = stderr {
-			for line in BufReader::new(err).lines().flatten() {
-				if CANCEL.load(Ordering::SeqCst) {
-					break;
-				}
-				emit_line(&app_c, &line);
-			}
+	for (attempt, format) in format_attempts.iter().enumerate() {
+		if CANCEL.load(Ordering::SeqCst) {
+			let _ = fs::remove_dir_all(&work);
+			return Err("Cancelled.".into());
 		}
-		if let Some(out) = stdout {
-			for line in BufReader::new(out).lines().flatten() {
-				if CANCEL.load(Ordering::SeqCst) {
-					break;
+		// Clear partial leftovers between attempts.
+		if attempt > 0 {
+			if let Ok(rd) = fs::read_dir(&work) {
+				for ent in rd.flatten() {
+					let _ = fs::remove_file(ent.path());
 				}
-				emit_line(&app_c, &line);
 			}
+			emit_progress(
+				&app,
+				"download",
+				&format!("Retrying download (format {format})…"),
+				10,
+			);
 		}
-	});
 
-	let status = child
-		.wait()
-		.map_err(|e| format!("yt-dlp exited abnormally: {e}"))?;
-	let _ = progress_thread.join();
+		let log_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+		let mut cmd = Command::new(&ytdlp);
+		cmd.arg("--no-warnings")
+			.arg("--newline")
+			.arg("--no-playlist")
+			.arg("--retries")
+			.arg("3")
+			.arg("--fragment-retries")
+			.arg("3")
+			.arg("-f")
+			.arg(format)
+			.arg("--merge-output-format")
+			.arg("mp4")
+			.arg("-o")
+			.arg(out_tmpl.to_string_lossy().as_ref())
+			.arg("--ffmpeg-location")
+			.arg(
+				ffmpeg
+					.parent()
+					.map(|p| p.to_string_lossy().to_string())
+					.unwrap_or_else(|| ffmpeg.to_string_lossy().to_string()),
+			);
 
-	if CANCEL.load(Ordering::SeqCst) {
-		let _ = fs::remove_dir_all(&work);
-		return Err("Cancelled.".into());
+		// Only request subs on the first attempt — subtitle fetch can fail the whole job.
+		if write_subs && attempt == 0 {
+			cmd.args([
+				"--write-subs",
+				"--write-auto-subs",
+				"--sub-langs",
+				"zh.*,zh-Hans,zh-CN,zh,en.*,en",
+				"--convert-subs",
+				"srt",
+			]);
+		}
+		cmd.arg(&url);
+		cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+		#[cfg(windows)]
+		{
+			use std::os::windows::process::CommandExt;
+			cmd.creation_flags(0x08000000);
+		}
+
+		let mut child = cmd
+			.spawn()
+			.map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+
+		let stdout = child.stdout.take();
+		let stderr = child.stderr.take();
+		let app_c = app.clone();
+		let log_c = Arc::clone(&log_buf);
+		let progress_thread = std::thread::spawn(move || {
+			let emit_line = |app: &AppHandle, l: &str, log: &Arc<Mutex<String>>| {
+				let l = l.trim();
+				if l.is_empty() {
+					return;
+				}
+				if let Ok(mut g) = log.lock() {
+					g.push_str(l);
+					g.push('\n');
+				}
+				if l.contains('%') {
+					if let Some(pct_str) = l.split_whitespace().find(|t| t.ends_with('%')) {
+						let num = pct_str.trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
+						let mapped = 8 + ((num / 100.0) * 55.0) as u32;
+						emit_progress(app, "download", l, mapped.min(65));
+					}
+				} else if l.starts_with("[Merger]") || l.starts_with("[ExtractAudio]") {
+					emit_progress(app, "download", l, 66);
+				}
+			};
+			if let Some(err) = stderr {
+				for line in BufReader::new(err).lines().flatten() {
+					if CANCEL.load(Ordering::SeqCst) {
+						break;
+					}
+					emit_line(&app_c, &line, &log_c);
+				}
+			}
+			if let Some(out) = stdout {
+				for line in BufReader::new(out).lines().flatten() {
+					if CANCEL.load(Ordering::SeqCst) {
+						break;
+					}
+					emit_line(&app_c, &line, &log_c);
+				}
+			}
+		});
+
+		let status = child
+			.wait()
+			.map_err(|e| format!("yt-dlp exited abnormally: {e}"))?;
+		let _ = progress_thread.join();
+
+		if CANCEL.load(Ordering::SeqCst) {
+			let _ = fs::remove_dir_all(&work);
+			return Err("Cancelled.".into());
+		}
+
+		if status.success() {
+			downloaded_ok = true;
+			break;
+		}
+
+		let log = log_buf.lock().map(|g| g.clone()).unwrap_or_default();
+		last_err = summarize_ytdlp_log(&log);
+		if last_err.is_empty() {
+			last_err = format!("yt-dlp exited with status {status}");
+		}
 	}
-	if !status.success() {
-		return Err(
-			"Download failed. Check the URL, your network, and that the content is available."
-				.into(),
-		);
+
+	if !downloaded_ok {
+		return Err(friendly_download_error(&last_err, &url));
 	}
 
 	// Find the downloaded video file
@@ -1471,7 +2010,10 @@ fn download_media_link_blocking(
 		}
 	}
 	let Some(full_video) = video_path else {
-		return Err("Download finished but no media file was found.".into());
+		return Err(
+			"Download finished but no media file was found.\nTry again, or pick a different episode."
+				.into(),
+		);
 	};
 
 	let stem = full_video
@@ -1506,11 +2048,11 @@ fn download_media_link_blocking(
 				subtitle_source = Some("ocr".into());
 			}
 			Err(e) => {
-					// Softsubs already present → keep them; otherwise surface OCR error softly.
-					if subtitle_path.is_none() {
-						emit_progress(&app, "ocr", &e, 95);
-						eprintln!("OCR skipped: {e}");
-					}
+				// Softsubs already present → keep them; otherwise surface OCR error softly.
+				if subtitle_path.is_none() {
+					emit_progress(&app, "ocr", &e, 95);
+					eprintln!("OCR skipped: {e}");
+				}
 			}
 		}
 	}

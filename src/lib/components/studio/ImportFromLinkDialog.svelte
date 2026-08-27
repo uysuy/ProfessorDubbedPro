@@ -4,15 +4,13 @@
 		LayoutGrid,
 		LoaderCircle,
 		Download,
-		Clapperboard,
 		ScanText,
 		AlertTriangle,
-		Play,
-		Pause,
 		Film,
-		ExternalLink,
-		ChevronRight,
-		Search
+		Search,
+		ChevronDown,
+		ListVideo,
+		Eye
 	} from '@lucide/svelte';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
@@ -20,6 +18,8 @@
 	import { Progress } from '$lib/components/ui/progress/index.js';
 	import { Checkbox } from '$lib/components/ui/checkbox/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.js';
+	import EpisodePickerDialog from '$lib/components/studio/EpisodePickerDialog.svelte';
+	import GalleryPreviewDialog from '$lib/components/studio/GalleryPreviewDialog.svelte';
 	import { dndStore } from '$lib/stores/dnd.svelte';
 	import { projectStore } from '$lib/stores/project.svelte';
 	import { studioUi } from '$lib/stores/studio-ui.svelte';
@@ -30,21 +30,24 @@
 		downloadMediaLink,
 		formatSecondsClock,
 		getLinkImportToolsStatus,
-		getMediaPreview,
 		listenLinkImportProgress,
 		parseClockToSeconds,
 		resolveMediaLink,
-		type MediaCandidate,
-		type MediaPreviewInfo
+		type MediaCandidate
 	} from '$lib/utils/link-import';
 	import {
-		DEFAULT_GALLERY_SHELF_ID,
-		GALLERY_SITE_FILTERS,
+		DEFAULT_GALLERY_SITE_ID,
+		DEFAULT_GALLERY_CATEGORY_ID,
+		GALLERY_SITE_COUNT,
+		filterGallerySites,
+		galleryBrowseRequest,
+		galleryCategoriesForSite,
+		galleryCategoryById,
 		gallerySearchQuery,
-		galleryShelfById,
-		galleryShelvesForSite,
-		type GalleryShelf,
-		type GallerySiteId
+		gallerySiteById,
+		siteCanAutoBrowse,
+		type GalleryCategory,
+		type GallerySite
 	} from '$lib/utils/video-gallery';
 
 	const open = $derived(studioUi.linkImportOpen);
@@ -71,33 +74,32 @@
 	let toolsHint = $state('');
 	let ocrReady = $state(false);
 	let unlisten: (() => void) | null = null;
-	let siteFilter = $state<GallerySiteId>('all');
-	let activeShelfId = $state(DEFAULT_GALLERY_SHELF_ID);
-	let showCustomLookup = $state(false);
+
+	let selectedSiteId = $state(DEFAULT_GALLERY_SITE_ID);
+	let selectedCategoryId = $state(DEFAULT_GALLERY_CATEGORY_ID);
+	let siteFilterText = $state('');
+	let siteMenuOpen = $state(false);
 	let autoLoadToken = 0;
-	/** Index into shelf.moreSeeds for catalog/DM pagination. */
 	let moreSeedIndex = $state(0);
-	/** Next 1-based playlist index for channel / episode pages. */
 	let nextPlaylistStart = $state(1);
 	let hasMore = $state(true);
-	/** Seed used for the current list (series URL when drilling episodes). */
 	let activeListSeed = $state('');
-	let episodeMode = $state(false);
+	let browseMode = $state<'search' | 'playlist' | 'catalog'>('search');
+	let moreSeeds = $state<string[]>([]);
+	let pageSize = $state(24);
+	let browseHint = $state<string | null>(null);
 
-	/** Stack of previous lists so Back from episodes returns to movies. */
-	let listStack = $state<{ entries: MediaCandidate[]; listLabel: string; siteLabel: string }[]>(
-		[]
+	let episodeDialogOpen = $state(false);
+	let episodeSeries = $state<MediaCandidate | null>(null);
+	let previewDialogOpen = $state(false);
+	let previewEntry = $state<MediaCandidate | null>(null);
+
+	const selectedSite = $derived(gallerySiteById(selectedSiteId));
+	const siteChoices = $derived(filterGallerySites(siteFilterText, 100));
+	const siteCategories = $derived(galleryCategoriesForSite(selectedSiteId));
+	const activeCategory = $derived(
+		galleryCategoryById(selectedCategoryId) ?? siteCategories[0] ?? null
 	);
-
-	let preview = $state<MediaPreviewInfo | null>(null);
-	let previewLoading = $state(false);
-	let previewError = $state<string | null>(null);
-	let previewToken = 0;
-	let previewVideoEl: HTMLVideoElement | undefined = $state();
-	let previewPlaying = $state(false);
-
-	const visibleShelves = $derived(galleryShelvesForSite(siteFilter));
-	const activeShelf = $derived(galleryShelfById(activeShelfId) ?? visibleShelves[0] ?? null);
 
 	const filteredEntries = $derived.by(() => {
 		const q = listFilter.trim().toLowerCase();
@@ -114,11 +116,13 @@
 		if (!v && busy) return;
 		studioUi.linkImportOpen = v;
 		if (!v) {
-			stopPreviewPlayback();
+			siteMenuOpen = false;
+			episodeDialogOpen = false;
+			previewDialogOpen = false;
 			resetSoft();
 		} else {
 			void refreshTools();
-			void openDefaultShelf();
+			void browseSelectedSite();
 		}
 	}
 
@@ -126,84 +130,96 @@
 		error = null;
 		status = null;
 		percent = 0;
-		previewError = null;
 		if (!busy) {
 			step = 'browse';
 			entries = [];
 			selected = null;
-			preview = null;
 			listFilter = '';
-			previewPlaying = false;
-			listStack = [];
 			listLabel = 'results';
 			siteLabel = '';
-			showCustomLookup = false;
 			moreSeedIndex = 0;
 			nextPlaylistStart = 1;
 			hasMore = true;
 			activeListSeed = '';
-			episodeMode = false;
 			loadingMore = false;
+			query = '';
+			episodeSeries = null;
+			previewEntry = null;
+			browseHint = null;
+			selectedCategoryId = DEFAULT_GALLERY_CATEGORY_ID;
 		}
 	}
 
-	function resetPagingForShelf(shelf: GalleryShelf) {
+	async function applyBrowseRequest(
+		req: ReturnType<typeof galleryBrowseRequest>,
+		userQuery: string
+	) {
+		browseMode = req.mode;
+		moreSeeds = req.moreSeeds ?? [];
 		moreSeedIndex = 0;
+		pageSize = req.pageSize;
 		nextPlaylistStart = 1;
-		hasMore = true;
-		activeListSeed = shelf.seed;
-		episodeMode = false;
-		const mode = shelf.mode ?? 'catalog';
-		if (mode === 'catalog') {
-			hasMore = (shelf.moreSeeds?.length ?? 0) > 0;
-		} else if (mode === 'search' || mode === 'playlist') {
-			hasMore = true;
+		hasMore =
+			req.mode === 'catalog' ? (req.moreSeeds?.length ?? 0) > 0 : req.shouldLoad;
+		activeListSeed = req.raw;
+		query = userQuery;
+		browseHint = req.hint ?? null;
+		error = null;
+
+		if (!req.shouldLoad || !req.raw) {
+			entries = [];
+			selected = null;
+			hasMore = false;
+			status = null;
+			return;
 		}
-	}
 
-	async function openDefaultShelf() {
-		const shelves = galleryShelvesForSite(siteFilter);
-		const shelf =
-			shelves.find((s) => s.id === activeShelfId) ??
-			shelves.find((s) => s.id === DEFAULT_GALLERY_SHELF_ID) ??
-			shelves[0];
-		if (!shelf) return;
-		await loadShelf(shelf, false);
-	}
-
-	async function loadShelf(shelf: GalleryShelf, clearEpisodeStack = true) {
-		activeShelfId = shelf.id;
-		if (clearEpisodeStack) listStack = [];
-		resetPagingForShelf(shelf);
 		const token = ++autoLoadToken;
-		const pageSize = shelf.pageSize ?? 24;
-		const mode = shelf.mode ?? 'catalog';
-		if (mode === 'search') {
-			await runResolve(gallerySearchQuery(shelf.seed, pageSize), false, {
-				replace: true
+		if (req.mode === 'search') {
+			await runResolve(req.raw, {
+				replace: true,
+				playlistStart: undefined,
+				playlistEnd: undefined
 			});
-			nextPlaylistStart = pageSize + 1;
-		} else if (mode === 'playlist') {
-			await runResolve(shelf.seed, false, {
+			nextPlaylistStart = req.pageSize + 1;
+		} else if (req.mode === 'playlist') {
+			await runResolve(req.raw, {
 				replace: true,
 				playlistStart: 1,
-				playlistEnd: pageSize
+				playlistEnd: req.pageSize
 			});
-			nextPlaylistStart = pageSize + 1;
+			nextPlaylistStart = req.pageSize + 1;
 		} else {
-			await runResolve(shelf.seed, false, { replace: true });
+			await runResolve(req.raw, { replace: true });
 		}
 		if (token !== autoLoadToken) return;
 	}
 
-	function onSiteFilter(id: GallerySiteId) {
-		siteFilter = id;
-		const shelves = galleryShelvesForSite(id);
-		const next =
-			shelves.find((s) => s.id === activeShelfId) ??
-			shelves.find((s) => s.id === DEFAULT_GALLERY_SHELF_ID) ??
-			shelves[0];
-		if (next) void loadShelf(next, true);
+	async function browseSelectedSite(userQuery = '') {
+		const site = gallerySiteById(selectedSiteId);
+		if (!site) return;
+		const cats = galleryCategoriesForSite(site.id);
+		const cat =
+			cats.find((c) => c.id === selectedCategoryId) ??
+			(!userQuery.trim() ? cats[0] : null) ??
+			null;
+		if (cat && !userQuery.trim()) selectedCategoryId = cat.id;
+		const req = galleryBrowseRequest(site, userQuery, 24, cat);
+		await applyBrowseRequest(req, userQuery);
+	}
+
+	function pickSite(site: GallerySite) {
+		selectedSiteId = site.id;
+		siteFilterText = '';
+		siteMenuOpen = false;
+		const cats = galleryCategoriesForSite(site.id);
+		selectedCategoryId = cats[0]?.id ?? '';
+		void browseSelectedSite('');
+	}
+
+	function pickCategory(cat: GalleryCategory) {
+		selectedCategoryId = cat.id;
+		void browseSelectedSite('');
 	}
 
 	function mergeEntries(incoming: MediaCandidate[]): number {
@@ -221,14 +237,54 @@
 
 	async function loadMore() {
 		if (!hasMore || loadingMore || busy) return;
-		const shelf = activeShelf;
-		if (!shelf && !episodeMode) return;
-
 		loadingMore = true;
 		error = null;
 		try {
-			if (episodeMode && activeListSeed) {
-				const pageSize = 40;
+			if (browseMode === 'catalog') {
+				if (moreSeedIndex >= moreSeeds.length) {
+					hasMore = false;
+					return;
+				}
+				const seed = moreSeeds[moreSeedIndex]!;
+				moreSeedIndex += 1;
+				const result = await resolveMediaLink(seed);
+				mergeEntries(result.entries);
+				if (moreSeedIndex >= moreSeeds.length) hasMore = false;
+				return;
+			}
+
+			if (browseMode === 'search') {
+				const site = selectedSite;
+				const fromList = activeListSeed.match(
+					/^(ytsearch|bilisearch|nicosearch|scsearch|gvsearch|yvsearch|rkfnsearch)\d*:/i
+				);
+				const key =
+					fromList?.[1]?.toLowerCase() ||
+					(site?.nativeSearch && site.searchKey && site.searchKey !== 'gvsearch'
+						? site.searchKey
+						: null) ||
+					(activeCategory?.mode === 'search' ? 'ytsearch' : null) ||
+					'ytsearch';
+				const seed =
+					query.trim() ||
+					(activeCategory?.mode === 'search' ? activeCategory.seed : '') ||
+					site?.defaultQuery ||
+					'';
+				if (!seed) {
+					hasMore = false;
+					return;
+				}
+				const total = nextPlaylistStart + pageSize - 1;
+				const raw = gallerySearchQuery(key, seed, total);
+				const result = await resolveMediaLink(raw);
+				const fresh = result.entries.slice(nextPlaylistStart - 1);
+				const n = mergeEntries(fresh);
+				nextPlaylistStart = total + 1;
+				if (n === 0 || fresh.length < pageSize / 2) hasMore = false;
+				return;
+			}
+
+			if (browseMode === 'playlist' && activeListSeed) {
 				const start = Math.max(1, nextPlaylistStart);
 				const end = start + pageSize - 1;
 				const result = await resolveMediaLink(activeListSeed, {
@@ -237,60 +293,17 @@
 				});
 				const n = mergeEntries(result.entries);
 				nextPlaylistStart = end + 1;
-				if (n === 0 || result.entries.length < pageSize / 2) hasMore = false;
-				return;
-			}
-
-			if (!shelf) return;
-			const mode = shelf.mode ?? 'catalog';
-			const pageSize = shelf.pageSize ?? 24;
-
-			if (mode === 'catalog') {
-				const seeds = shelf.moreSeeds ?? [];
-				if (moreSeedIndex >= seeds.length) {
-					hasMore = false;
-					return;
-				}
-				const seed = seeds[moreSeedIndex]!;
-				moreSeedIndex += 1;
-				const result = await resolveMediaLink(seed);
-				mergeEntries(result.entries);
-				if (moreSeedIndex >= seeds.length) hasMore = false;
-				return;
-			}
-
-			if (mode === 'search') {
-				const total = nextPlaylistStart + pageSize - 1;
-				const result = await resolveMediaLink(gallerySearchQuery(shelf.seed, total));
-				const fresh = result.entries.slice(nextPlaylistStart - 1);
-				const n = mergeEntries(fresh);
-				nextPlaylistStart = total + 1;
-				if (n === 0 || fresh.length < pageSize / 2) hasMore = false;
-				return;
-			}
-
-			if (mode === 'playlist') {
-				const start = Math.max(1, nextPlaylistStart);
-				const end = start + pageSize - 1;
-				const result = await resolveMediaLink(shelf.seed, {
-					playlistStart: start,
-					playlistEnd: end
-				});
-				const n = mergeEntries(result.entries);
-				nextPlaylistStart = end + 1;
 				if (n === 0 || result.entries.length < pageSize / 2) {
-					// Try moreSeeds if playlist exhausted
-					const seeds = shelf.moreSeeds ?? [];
-					if (moreSeedIndex < seeds.length) {
-						const seed = seeds[moreSeedIndex]!;
+					if (moreSeedIndex < moreSeeds.length) {
+						const seed = moreSeeds[moreSeedIndex]!;
 						moreSeedIndex += 1;
+						activeListSeed = seed;
 						const extra = await resolveMediaLink(seed, {
 							playlistStart: 1,
 							playlistEnd: pageSize
 						});
 						mergeEntries(extra.entries);
 						nextPlaylistStart = pageSize + 1;
-						activeListSeed = seed;
 					} else {
 						hasMore = false;
 					}
@@ -311,20 +324,6 @@
 		}
 	}
 
-	function stopPreviewPlayback() {
-		previewToken += 1;
-		if (previewVideoEl) {
-			try {
-				previewVideoEl.pause();
-				previewVideoEl.removeAttribute('src');
-				previewVideoEl.load();
-			} catch {
-				/* ignore */
-			}
-		}
-		previewPlaying = false;
-	}
-
 	async function refreshTools() {
 		if (!isTauriRuntime()) {
 			toolsHint = 'Video Gallery requires the desktop app (`pnpm tauri:dev`).';
@@ -334,11 +333,9 @@
 			const s = await getLinkImportToolsStatus();
 			ocrReady = s.ocrReady;
 			toolsHint = s.ytdlp
-				? 'yt-dlp ready · gallery streams skip site ads when possible'
+				? `yt-dlp ready · ${GALLERY_SITE_COUNT.toLocaleString()} supported sites`
 				: 'yt-dlp missing — run `pnpm ytdlp:download` and restart';
-			if (runOcr && !ocrReady) {
-				toolsHint += ' · OCR needs `pnpm ocr:setup`';
-			}
+			if (runOcr && !ocrReady) toolsHint += ' · OCR needs `pnpm ocr:setup`';
 		} catch (e) {
 			toolsHint = e instanceof Error ? e.message : String(e);
 		}
@@ -353,80 +350,12 @@
 	}
 
 	onDestroy(() => {
-		stopPreviewPlayback();
 		unlisten?.();
 		unlisten = null;
 	});
 
-	async function loadPreview(entry: MediaCandidate) {
-		stopPreviewPlayback();
-		previewError = null;
-
-		// Instant poster from list row — never block the UI waiting on yt-dlp first.
-		preview = {
-			kind: 'none',
-			url: null,
-			thumbnail: entry.thumbnail,
-			title: entry.title,
-			durationS: entry.durationS,
-			webpageUrl: entry.webpageUrl,
-			site: entry.site
-		};
-
-		if ((entry.kind || 'video') === 'series') {
-			previewLoading = false;
-			return;
-		}
-
-		const token = ++previewToken;
-		previewLoading = true;
-		// Debounce so rapid list clicks don't queue many yt-dlp jobs.
-		const isFastEmbed =
-			/youtube\.com|youtu\.be|bilibili\.com|b23\.tv/i.test(entry.webpageUrl) ||
-			/youtube|bilibili/i.test(entry.site);
-		await new Promise((r) => setTimeout(r, isFastEmbed ? 120 : 400));
-		if (token !== previewToken) return;
-
-		try {
-			const info = await getMediaPreview(entry.webpageUrl);
-			if (token !== previewToken) return;
-			preview = {
-				...info,
-				title:
-					info.title && info.title !== entry.id && info.title !== 'Preview'
-						? info.title
-						: entry.title,
-				durationS: info.durationS ?? entry.durationS,
-				thumbnail: info.thumbnail ?? entry.thumbnail
-			};
-			if (selected && selected.id === entry.id) {
-				selected = {
-					...entry,
-					title: preview.title || entry.title,
-					durationS: preview.durationS ?? entry.durationS,
-					thumbnail: preview.thumbnail ?? entry.thumbnail
-				};
-			}
-		} catch (e) {
-			if (token !== previewToken) return;
-			previewError = e instanceof Error ? e.message : String(e);
-			preview = {
-				kind: 'none',
-				url: null,
-				thumbnail: entry.thumbnail,
-				title: entry.title,
-				durationS: entry.durationS,
-				webpageUrl: entry.webpageUrl,
-				site: entry.site
-			};
-		} finally {
-			if (token === previewToken) previewLoading = false;
-		}
-	}
-
 	async function runResolve(
 		raw: string,
-		pushStack: boolean,
 		opts?: {
 			replace?: boolean;
 			playlistStart?: number;
@@ -438,24 +367,17 @@
 			error = 'Video Gallery requires the desktop app.';
 			return;
 		}
-		// Cancel any in-flight yt-dlp so shelf/episode switches stay responsive.
 		await cancelLinkImport().catch(() => undefined);
 		busy = true;
 		status = 'Loading gallery…';
 		percent = 5;
-		stopPreviewPlayback();
+		selected = null;
 		await ensureProgressListener();
 		try {
 			const result = await resolveMediaLink(raw, {
 				playlistStart: opts?.playlistStart,
 				playlistEnd: opts?.playlistEnd
 			});
-			if (pushStack && entries.length) {
-				listStack = [
-					...listStack,
-					{ entries: [...entries], listLabel, siteLabel }
-				];
-			}
 			siteLabel = result.input.site;
 			listLabel = result.listLabel || (result.entries.length > 1 ? 'results' : 'video');
 			const mapped = result.entries.map((e) => ({
@@ -467,18 +389,14 @@
 			} else {
 				entries = mapped;
 			}
-			selected = entries[0] ?? null;
 			step = 'browse';
 			status = null;
 			listFilter = '';
-			// Poster only at first — stream preview resolves after debounce (non-blocking).
-			if (selected) void loadPreview(selected);
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
 			if (opts?.replace !== false) {
 				entries = [];
 				selected = null;
-				preview = null;
 			}
 		} finally {
 			busy = false;
@@ -488,62 +406,58 @@
 
 	async function onLookup() {
 		const raw = query.trim();
-		if (!raw) {
-			error = 'Enter a search name or paste a supported URL.';
+		const site = selectedSite;
+		if (!raw && !site) {
+			error = 'Pick a website or enter a search / URL.';
 			return;
 		}
-		listStack = [];
-		episodeMode = false;
-		moreSeedIndex = 0;
-		nextPlaylistStart = 1;
-		hasMore = true;
-		activeListSeed = raw;
-		await runResolve(raw, false, { replace: true });
-	}
-
-	function focusEntry(entry: MediaCandidate) {
-		selected = entry;
-		error = null;
-		void loadPreview(entry);
-	}
-
-	async function openSeriesOrConfirm() {
-		if (!selected) return;
-		if ((selected.kind || 'video') === 'series') {
-			activeListSeed = selected.webpageUrl;
-			episodeMode = true;
+		if (/^https?:\/\//i.test(raw) || /^(ytsearch|bilisearch|gvsearch|scsearch|nicosearch)/i.test(raw)) {
+			activeListSeed = raw;
+			browseMode = /^https?:\/\//i.test(raw) ? 'playlist' : 'search';
+			moreSeedIndex = 0;
 			nextPlaylistStart = 1;
 			hasMore = true;
-			moreSeedIndex = 0;
-			await runResolve(selected.webpageUrl, true, {
-				replace: true,
-				playlistStart: 1,
-				playlistEnd: 24
-			});
-			nextPlaylistStart = 25;
+			await runResolve(raw, { replace: true });
+			return;
+		}
+		await browseSelectedSite(raw || site?.defaultQuery || '');
+	}
+
+	function selectEntry(entry: MediaCandidate) {
+		selected = entry;
+		error = null;
+	}
+
+	function openPreviewDialog(entry: MediaCandidate) {
+		selected = entry;
+		previewEntry = entry;
+		previewDialogOpen = true;
+		error = null;
+	}
+
+	function openEpisodesDialog(entry?: MediaCandidate | null) {
+		const series = entry ?? selected;
+		if (!series || (series.kind || 'video') !== 'series') return;
+		episodeSeries = series;
+		episodeDialogOpen = true;
+	}
+
+	function onEpisodePicked(episode: MediaCandidate) {
+		selected = { ...episode, kind: 'video' };
+		step = 'options';
+		error = null;
+	}
+
+	function useSelectedVideo(entry?: MediaCandidate | null) {
+		const item = entry ?? selected;
+		if (!item) return;
+		selected = item;
+		if ((item.kind || 'video') === 'series') {
+			openEpisodesDialog(item);
 			return;
 		}
 		step = 'options';
 		error = null;
-		stopPreviewPlayback();
-	}
-
-	function popListStack() {
-		const prev = listStack[listStack.length - 1];
-		if (!prev) return false;
-		listStack = listStack.slice(0, -1);
-		entries = prev.entries;
-		listLabel = prev.listLabel;
-		siteLabel = prev.siteLabel;
-		episodeMode = false;
-		const shelf = activeShelf;
-		if (shelf) resetPagingForShelf(shelf);
-		selected = entries[0] ?? null;
-		if (selected) void loadPreview(selected);
-		else {
-			preview = null;
-		}
-		return true;
 	}
 
 	async function onImport() {
@@ -571,7 +485,6 @@
 		error = null;
 		status = 'Downloading…';
 		percent = 8;
-		stopPreviewPlayback();
 		await ensureProgressListener();
 
 		try {
@@ -643,23 +556,6 @@
 		status = 'Cancelled';
 		step = 'browse';
 	}
-
-	function toggleStreamPlay() {
-		const el = previewVideoEl;
-		if (!el) return;
-		if (el.paused) {
-			void el.play().then(() => {
-				previewPlaying = true;
-			});
-		} else {
-			el.pause();
-			previewPlaying = false;
-		}
-	}
-
-	function openInBrowser(url: string) {
-		window.open(url, '_blank', 'noopener,noreferrer');
-	}
 </script>
 
 <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -673,8 +569,9 @@
 				Video Gallery
 			</Dialog.Title>
 			<Dialog.Description>
-				Browse WeTV & YouTube drama shelves. Preview with yt-dlp streams, open episodes, then use a
-				video.
+				Pick a website ({GALLERY_SITE_COUNT.toLocaleString()}+). WeTV / YouTube / Dailymotion have
+				<strong class="font-medium text-foreground">categories</strong> with many titles — other
+				sites load homepage titles automatically (or paste a video URL). Double-click to preview.
 			</Dialog.Description>
 		</Dialog.Header>
 
@@ -687,125 +584,209 @@
 		{/if}
 
 		<div class="gallery-body min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
-		{#if step === 'browse'}
-			<div class="min-w-0 space-y-3 py-1">
-				<!-- Site filter + list filter -->
-				<div class="flex min-w-0 flex-wrap items-center gap-2">
-					<div
-						class="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg border border-border/60 bg-muted/20 p-0.5"
-						role="tablist"
-						aria-label="Gallery source"
-					>
-						{#each GALLERY_SITE_FILTERS as chip (chip.id)}
-							<button
-								type="button"
-								role="tab"
-								aria-selected={siteFilter === chip.id}
-								class="rounded-md px-3 py-1.5 text-[11px] transition-colors
-									{siteFilter === chip.id
-									? 'bg-background font-medium text-foreground shadow-sm'
-									: 'text-muted-foreground hover:text-foreground'}"
-								disabled={busy}
-								onclick={() => onSiteFilter(chip.id)}
+			{#if step === 'browse'}
+				<div class="min-w-0 space-y-3 py-1">
+					<!-- Website dropdown + search -->
+					<div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
+						<div class="relative min-w-0 flex-1 basis-[14rem]">
+							<Label class="mb-1 text-[10px] text-muted-foreground" for="gallery-site"
+								>Website</Label
 							>
-								{chip.label}
+							<button
+								id="gallery-site"
+								type="button"
+								class="flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-md border border-border/70 bg-background px-3 text-left text-[12px] hover:bg-muted/30"
+								disabled={busy}
+								aria-expanded={siteMenuOpen}
+								aria-haspopup="listbox"
+								onclick={() => (siteMenuOpen = !siteMenuOpen)}
+							>
+								<span class="truncate font-medium"
+									>{selectedSite?.label ?? 'Select website…'}</span
+								>
+								<ChevronDown class="size-3.5 shrink-0 opacity-60" />
 							</button>
-						{/each}
+							{#if siteMenuOpen}
+								<div
+									class="absolute z-40 mt-1 w-full overflow-hidden rounded-md border border-border bg-popover shadow-lg"
+									role="listbox"
+								>
+									<div class="border-b border-border/60 p-2">
+										<Input
+											class="h-8 text-[12px]"
+											placeholder="Filter {GALLERY_SITE_COUNT.toLocaleString()} sites…"
+											bind:value={siteFilterText}
+											autofocus
+										/>
+									</div>
+									<div class="max-h-56 overflow-y-auto p-1">
+										{#each siteChoices as site (site.id)}
+											<button
+												type="button"
+												role="option"
+												aria-selected={selectedSiteId === site.id}
+												class="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-[12px]
+													{selectedSiteId === site.id
+													? 'bg-primary/15 text-foreground'
+													: 'hover:bg-muted/50'}"
+												onclick={() => pickSite(site)}
+											>
+												<span class="truncate">{site.label}</span>
+												<span class="shrink-0 text-[10px] text-muted-foreground">
+													{#if galleryCategoriesForSite(site.id).length}
+														categories
+													{:else if site.browse}
+														catalog
+													{:else if site.nativeSearch}
+														search
+													{:else}
+														URL / keywords
+													{/if}
+												</span>
+											</button>
+										{/each}
+										{#if !siteChoices.length}
+											<p class="px-2 py-3 text-center text-[11px] text-muted-foreground">
+												No sites match
+											</p>
+										{/if}
+									</div>
+								</div>
+							{/if}
+						</div>
+
+						<div class="min-w-0 flex-[1.4]">
+							<Label class="mb-1 text-[10px] text-muted-foreground" for="gallery-query"
+								>Search / URL</Label
+							>
+							<div class="flex gap-2">
+								<Input
+									id="gallery-query"
+									class="h-9 min-w-0 flex-1 text-[12px]"
+									placeholder="Keywords for this site, or paste any supported URL"
+									bind:value={query}
+									disabled={busy}
+									onkeydown={(e) => {
+										if (e.key === 'Enter') {
+											e.preventDefault();
+											void onLookup();
+										}
+									}}
+								/>
+								<Button
+									size="sm"
+									class="h-9 shrink-0"
+									disabled={busy}
+									onclick={() => void onLookup()}
+								>
+									{#if busy && !entries.length}
+										<LoaderCircle class="size-3.5 animate-spin" />
+									{:else}
+										<Search class="size-3.5" />
+									{/if}
+									Browse
+								</Button>
+							</div>
+						</div>
 					</div>
-					<div class="min-w-0 flex-1 basis-[10rem]">
+
+					{#if siteCategories.length}
+						<div class="gallery-categories flex min-w-0 max-w-full gap-2 overflow-x-auto pb-1">
+							{#each siteCategories as cat (cat.id)}
+								<button
+									type="button"
+									class="shrink-0 rounded-full border px-3.5 py-1.5 text-[11px] whitespace-nowrap transition-colors
+										{selectedCategoryId === cat.id
+										? 'border-primary/60 bg-primary/15 font-medium text-foreground'
+										: 'border-border/50 bg-background text-muted-foreground hover:border-border hover:text-foreground'}"
+									disabled={busy}
+									title={cat.description}
+									onclick={() => pickCategory(cat)}
+								>
+									{cat.label}
+								</button>
+							{/each}
+						</div>
+					{/if}
+
+					<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+						<p class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+							{#if selectedSite}
+								<span class="font-medium text-foreground">{selectedSite.label}</span>
+								{#if activeCategory && siteCategories.length}
+									· {activeCategory.label}
+								{:else if selectedSite.nativeSearch}
+									· native search
+								{:else if selectedSite.browse}
+									· catalog
+								{:else}
+									· paste URL or keywords
+								{/if}
+							{/if}
+							{#if entries.length}
+								· <span class="font-medium text-foreground">{filteredEntries.length}</span>
+								{#if filteredEntries.length !== entries.length}
+									/ {entries.length}
+								{/if}
+								{listLabel}
+								{#if siteLabel}
+									· {siteLabel}
+								{/if}
+							{/if}
+						</p>
 						<Input
-							class="h-8 w-full min-w-0 text-[11px]"
+							class="h-8 w-full max-w-[12rem] text-[11px] sm:w-44"
 							placeholder="Filter titles…"
 							bind:value={listFilter}
 							disabled={busy || !entries.length}
 						/>
 					</div>
-				</div>
 
-				<!-- Shelves: compact single-line chips -->
-				<div class="gallery-shelves flex min-w-0 max-w-full gap-2 overflow-x-auto pb-1">
-					{#each visibleShelves as shelf (shelf.id)}
-						<button
-							type="button"
-							class="shrink-0 rounded-full border px-3.5 py-1.5 text-[11px] whitespace-nowrap transition-colors
-								{activeShelfId === shelf.id && !episodeMode
-								? 'border-primary/60 bg-primary/15 font-medium text-foreground'
-								: 'border-border/50 bg-background text-muted-foreground hover:border-border hover:text-foreground'}"
-							disabled={busy}
-							title={shelf.description}
-							onclick={() => void loadShelf(shelf, true)}
+					{#if browseHint && !entries.length && !busy}
+						<p
+							class="rounded-md border border-border/60 bg-muted/15 px-2.5 py-2 text-[11px] text-muted-foreground"
 						>
-							<span class="text-[10px] opacity-70">{shelf.site === 'wetv' ? 'WeTV' : shelf.site === 'youtube' ? 'YT' : 'DM'}</span>
-							· {shelf.label}
-						</button>
-					{/each}
-				</div>
+							{browseHint}
+						</p>
+					{/if}
 
-				<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
-					<p class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
-						{#if episodeMode}
-							<span class="font-medium text-foreground">Episodes</span>
-							· Back returns to series
-						{:else if activeShelf}
-							<span class="font-medium text-foreground"
-								>{activeShelf.site === 'wetv' ? 'WeTV' : activeShelf.site === 'youtube' ? 'YouTube' : 'Dailymotion'}
-								· {activeShelf.label}</span
-							>
-						{/if}
-						{#if entries.length}
-							· <span class="font-medium text-foreground">{filteredEntries.length}</span>
-							{#if filteredEntries.length !== entries.length}
-								/ {entries.length}
-							{/if}
-							{listLabel}
-						{/if}
-					</p>
-					<button
-						type="button"
-						class="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-						onclick={() => (showCustomLookup = !showCustomLookup)}
-					>
-						<Search class="size-3" />
-						{showCustomLookup ? 'Hide search' : 'Custom search'}
-					</button>
-				</div>
-
-				{#if showCustomLookup}
-					<div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
-						<Input
-							id="link-query"
-							class="h-8 min-w-0 flex-1 text-[12px]"
-							placeholder="Paste URL or type a search name"
-							bind:value={query}
-							disabled={busy}
-							onkeydown={(e) => {
-								if (e.key === 'Enter') {
-									e.preventDefault();
-									void onLookup();
-								}
-							}}
-						/>
-						<Button
-							size="sm"
-							class="shrink-0"
-							disabled={busy || !query.trim()}
-							onclick={() => void onLookup()}
-						>
-							{#if busy && !entries.length}
-								<LoaderCircle class="size-3.5 animate-spin" />
-							{:else}
-								<Clapperboard class="size-3.5" />
-							{/if}
-							Look up
-						</Button>
-					</div>
-				{/if}
-
-				<!-- List + preview -->
-				<div class="grid min-w-0 gap-3 md:grid-cols-2">
+					<!-- Full-width title list (preview is a separate dialog on double-click) -->
 					<div class="flex min-h-0 min-w-0 flex-col gap-2">
+						{#if selected}
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/15 px-2.5 py-2"
+							>
+								<p class="min-w-0 flex-1 truncate text-[12px]">
+									<span class="font-medium text-foreground">{selected.title}</span>
+									<span class="text-muted-foreground">
+										· double-click to preview
+									</span>
+								</p>
+								<div class="flex shrink-0 flex-wrap gap-1.5">
+									<Button
+										size="sm"
+										variant="secondary"
+										class="h-7 text-[11px]"
+										onclick={() => openPreviewDialog(selected!)}
+									>
+										<Eye class="size-3.5" /> Preview
+									</Button>
+									{#if selectedIsSeries}
+										<Button
+											size="sm"
+											variant="outline"
+											class="h-7 text-[11px]"
+											disabled={busy}
+											onclick={() => openEpisodesDialog(selected)}
+										>
+											<ListVideo class="size-3.5" /> Episodes
+										</Button>
+									{/if}
+								</div>
+							</div>
+						{/if}
 						<div
-							class="max-h-[min(24rem,42vh)] min-h-[12rem] space-y-1 overflow-y-auto rounded-lg border border-border/60 bg-muted/10 p-2"
+							class="max-h-[min(32rem,52vh)] min-h-[14rem] space-y-1 overflow-y-auto rounded-lg border border-border/60 bg-muted/10 p-2"
 							role="listbox"
 							aria-label="Video gallery list"
 							onscroll={onListScroll}
@@ -813,7 +794,7 @@
 							{#if busy && !entries.length}
 								<div class="grid place-items-center gap-2 px-2 py-10 text-muted-foreground">
 									<LoaderCircle class="size-5 animate-spin text-primary" />
-									<span class="text-[11px]">Loading shelf…</span>
+									<span class="text-[11px]">Loading {selectedSite?.label ?? 'gallery'}…</span>
 								</div>
 							{:else if filteredEntries.length}
 								{#each filteredEntries as entry (entry.id + entry.webpageUrl)}
@@ -827,10 +808,14 @@
 											{active
 											? 'border-primary/50 bg-primary/10'
 											: 'border-transparent bg-transparent hover:border-border/70 hover:bg-muted/40'}"
-										onclick={() => focusEntry(entry)}
+										onclick={() => selectEntry(entry)}
 										ondblclick={() => {
-											focusEntry(entry);
-											void openSeriesOrConfirm();
+											if (isSeries) {
+												selectEntry(entry);
+												openEpisodesDialog(entry);
+											} else {
+												openPreviewDialog(entry);
+											}
 										}}
 									>
 										<div
@@ -867,16 +852,13 @@
 											<span class="line-clamp-2 text-[12px] font-medium text-foreground"
 												>{entry.title}</span
 											>
-											<span class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-muted-foreground">
+											<span
+												class="mt-0.5 flex items-center gap-1 truncate text-[10px] text-muted-foreground"
+											>
 												{#if entry.uploader && entry.uploader !== entry.title}
 													<span class="truncate">{entry.uploader}</span>
 												{:else}
 													<span class="truncate opacity-70">{entry.site}</span>
-												{/if}
-												{#if isSeries}
-													<span class="inline-flex items-center gap-0.5 text-primary"
-														>Episodes <ChevronRight class="size-3" /></span
-													>
 												{/if}
 											</span>
 										</span>
@@ -884,7 +866,9 @@
 								{/each}
 								<div class="px-1 py-2 text-center">
 									{#if loadingMore}
-										<span class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+										<span
+											class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground"
+										>
 											<LoaderCircle class="size-3.5 animate-spin" /> Loading more…
 										</span>
 									{:else if hasMore}
@@ -903,209 +887,114 @@
 								</div>
 							{:else}
 								<div class="space-y-2 px-3 py-8 text-center text-[11px] text-muted-foreground">
-									<p class="font-medium text-foreground/80">No titles on this shelf</p>
+									<p class="font-medium text-foreground/80">
+										{#if busy}
+											Loading titles…
+										{:else if browseHint}
+											Couldn’t load homepage titles
+										{:else}
+											No titles yet
+										{/if}
+									</p>
 									<p>
-										Try another shelf, or use Custom search. Dailymotion can be empty by region.
+										{#if siteCategories.length}
+											Pick a category chip above — that loads many titles (like before).
+										{:else if siteCanAutoBrowse(selectedSite)}
+											Browse loads videos from this site’s homepage. Double-click to preview, or
+											paste a direct video URL.
+										{:else}
+											Most of the 1,390+ sites need a <strong>pasted video URL</strong>. For a full
+											movie shelf, choose <strong>WeTV</strong>, <strong>youtube</strong>, or
+											<strong>dailymotion</strong> and pick a category.
+										{/if}
 									</p>
 								</div>
 							{/if}
 						</div>
 					</div>
-
-					<div class="flex min-h-0 min-w-0 flex-col gap-2">
-						<p class="text-[11px] font-medium text-foreground">Preview</p>
-						<div
-							class="relative aspect-video w-full max-w-full overflow-hidden rounded-md border border-border/70 bg-black/90"
-						>
-							{#if previewLoading}
-								<div class="absolute inset-0 grid place-items-center gap-2 text-muted-foreground">
-									<LoaderCircle class="size-6 animate-spin text-primary" />
-									<span class="text-[11px]">Loading preview…</span>
-								</div>
-							{:else if preview?.kind === 'embed' && preview.url}
-								<iframe
-									title="Video preview"
-									src={preview.url}
-									class="size-full border-0"
-									allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-									allowfullscreen
-									referrerpolicy="strict-origin-when-cross-origin"
-								></iframe>
-							{:else if preview?.kind === 'stream' && preview.url}
-								<video
-									bind:this={previewVideoEl}
-									class="size-full object-contain"
-									src={preview.url}
-									controls
-									playsinline
-									preload="metadata"
-									onplay={() => (previewPlaying = true)}
-									onpause={() => (previewPlaying = false)}
-								>
-									<track kind="captions" />
-								</video>
-							{:else if preview?.thumbnail || selected?.thumbnail}
-								<img
-									src={preview?.thumbnail || selected?.thumbnail || ''}
-									alt=""
-									class="size-full object-contain opacity-90"
-									referrerpolicy="no-referrer"
-								/>
-								{#if selectedIsSeries}
-									<div
-										class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-3 py-2 text-[10px] text-white/90"
-									>
-										Series selected — open episodes to pick a video to download.
-									</div>
-								{:else if preview?.kind === 'none'}
-									<div
-										class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-3 py-2 text-[10px] text-white/90"
-									>
-										Live preview unavailable — thumbnail only. You can still use the video.
-									</div>
-								{/if}
-							{:else}
-								<div class="absolute inset-0 grid place-items-center px-4 text-center text-[11px] text-muted-foreground">
-									Pick a title from a shelf to preview
-								</div>
-							{/if}
-						</div>
-
-						{#if selected}
-							<div class="space-y-1">
-								<p class="line-clamp-2 text-[12px] font-medium text-foreground">
-									{preview?.title || selected.title}
-								</p>
-								<p class="text-[10px] text-muted-foreground">
-									{selected.uploader ? `${selected.uploader} · ` : ''}
-									{preview?.site || selected.site}
-									{#if (preview?.durationS ?? selected.durationS) != null}
-										· {formatSecondsClock((preview?.durationS ?? selected.durationS)!)}
-									{/if}
-								</p>
-								{#if previewError}
-									<p class="text-[10px] text-amber-700 dark:text-amber-400">{previewError}</p>
-								{/if}
-							</div>
-							<div class="flex flex-wrap gap-2">
-								{#if preview?.kind === 'stream' && preview.url}
-									<Button size="sm" variant="secondary" onclick={toggleStreamPlay}>
-										{#if previewPlaying}
-											<Pause class="size-3.5" /> Pause
-										{:else}
-											<Play class="size-3.5" /> Play
-										{/if}
-									</Button>
-									<span class="self-center text-[10px] text-muted-foreground"
-										>Ad-light stream (yt-dlp)</span
-									>
-								{/if}
-								<Button
-									size="sm"
-									variant="outline"
-									onclick={() => {
-										const url = selected?.webpageUrl;
-										if (url) openInBrowser(url);
-									}}
-								>
-									<ExternalLink class="size-3.5" /> Open page
-								</Button>
-								<Button
-									size="sm"
-									disabled={!selected || busy}
-									onclick={() => void openSeriesOrConfirm()}
-								>
-									{#if selectedIsSeries}
-										Open episodes
-									{:else}
-										Use this video
-									{/if}
-								</Button>
-							</div>
+				</div>
+			{:else}
+				<div class="space-y-3 py-1">
+					<div class="flex gap-3 rounded-md border border-border/60 bg-muted/15 px-2.5 py-2">
+						{#if selected?.thumbnail}
+							<img
+								src={selected.thumbnail}
+								alt=""
+								class="h-14 w-[5.5rem] shrink-0 rounded object-cover ring-1 ring-border/50"
+								referrerpolicy="no-referrer"
+							/>
 						{/if}
+						<div class="min-w-0">
+							<p class="line-clamp-2 text-[12px] font-medium text-foreground">{selected?.title}</p>
+							<p class="mt-0.5 text-[10px] text-muted-foreground">
+								{selected?.site}
+								{#if selected?.durationS != null}
+									· {formatSecondsClock(selected.durationS)}
+								{/if}
+							</p>
+						</div>
 					</div>
-				</div>
-			</div>
-		{:else}
-			<div class="space-y-3 py-1">
-				<div class="flex gap-3 rounded-md border border-border/60 bg-muted/15 px-2.5 py-2">
-					{#if selected?.thumbnail || preview?.thumbnail}
-						<img
-							src={selected?.thumbnail || preview?.thumbnail || ''}
-							alt=""
-							class="h-14 w-[5.5rem] shrink-0 rounded object-cover ring-1 ring-border/50"
-							referrerpolicy="no-referrer"
-						/>
-					{/if}
-					<div class="min-w-0">
-						<p class="line-clamp-2 text-[12px] font-medium text-foreground">{selected?.title}</p>
-						<p class="mt-0.5 text-[10px] text-muted-foreground">
-							{selected?.site}
-							{#if selected?.durationS != null}
-								· {formatSecondsClock(selected.durationS)}
-							{/if}
-						</p>
-					</div>
-				</div>
 
-				<div class="grid grid-cols-2 gap-2">
-					<div class="space-y-1">
-						<Label for="link-start">Start (optional)</Label>
-						<Input id="link-start" placeholder="0:00" bind:value={startClock} disabled={busy} />
+					<div class="grid grid-cols-2 gap-2">
+						<div class="space-y-1">
+							<Label for="link-start">Start (optional)</Label>
+							<Input id="link-start" placeholder="0:00" bind:value={startClock} disabled={busy} />
+						</div>
+						<div class="space-y-1">
+							<Label for="link-end">End (optional)</Label>
+							<Input id="link-end" placeholder="5:00" bind:value={endClock} disabled={busy} />
+						</div>
 					</div>
-					<div class="space-y-1">
-						<Label for="link-end">End (optional)</Label>
-						<Input id="link-end" placeholder="5:00" bind:value={endClock} disabled={busy} />
-					</div>
-				</div>
-				<p class="text-[10px] text-muted-foreground">MM:SS or HH:MM:SS — leave blank for the full video.</p>
+					<p class="text-[10px] text-muted-foreground">
+						MM:SS or HH:MM:SS — leave blank for the full video.
+					</p>
 
-				<label class="flex items-start gap-2 text-[12px] text-foreground">
-					<Checkbox bind:checked={writeSubs} disabled={busy} class="mt-0.5" />
-					<span class="leading-snug">
-						<span class="font-medium">Prefer soft / auto subtitles</span>
-						<span class="block text-[10px] text-muted-foreground"
-							>When the site provides them (best timing).</span
-						>
-					</span>
-				</label>
-
-				<label class="flex items-start gap-2 text-[12px] text-foreground">
-					<Checkbox bind:checked={runOcr} disabled={busy} class="mt-0.5" />
-					<span class="leading-snug">
-						<span class="inline-flex items-center gap-1 font-medium"
-							><ScanText class="size-3.5" /> OCR burned-in hardsubs</span
-						>
-						<span class="block text-[10px] text-muted-foreground">
-							{#if ocrReady}
-								Samples the bottom subtitle band (~every second).
-							{:else}
-								Needs <code class="text-[10px]">pnpm ocr:setup</code> first.
-							{/if}
+					<label class="flex items-start gap-2 text-[12px] text-foreground">
+						<Checkbox bind:checked={writeSubs} disabled={busy} class="mt-0.5" />
+						<span class="leading-snug">
+							<span class="font-medium">Prefer soft / auto subtitles</span>
+							<span class="block text-[10px] text-muted-foreground"
+								>When the site provides them (best timing).</span
+							>
 						</span>
-					</span>
-				</label>
+					</label>
 
-				{#if runOcr}
-					<div class="space-y-1 pl-6">
-						<Label for="ocr-interval">OCR interval (seconds)</Label>
-						<Input id="ocr-interval" class="max-w-24" bind:value={ocrInterval} disabled={busy} />
-					</div>
-				{/if}
+					<label class="flex items-start gap-2 text-[12px] text-foreground">
+						<Checkbox bind:checked={runOcr} disabled={busy} class="mt-0.5" />
+						<span class="leading-snug">
+							<span class="inline-flex items-center gap-1 font-medium"
+								><ScanText class="size-3.5" /> OCR burned-in hardsubs</span
+							>
+							<span class="block text-[10px] text-muted-foreground">
+								{#if ocrReady}
+									Samples the bottom subtitle band (~every second).
+								{:else}
+									Needs <code class="text-[10px]">pnpm ocr:setup</code> first.
+								{/if}
+							</span>
+						</span>
+					</label>
 
-				<label
-					class="flex items-start gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-[11px] text-foreground"
-				>
-					<Checkbox bind:checked={rightsOk} disabled={busy} class="mt-0.5" />
-					<span class="leading-snug">
-						<span class="inline-flex items-center gap-1 font-medium"
-							><AlertTriangle class="size-3.5 text-amber-600 dark:text-amber-400" />
-							I have the right to download and dub this media</span
-						>
-					</span>
-				</label>
-			</div>
-		{/if}
+					{#if runOcr}
+						<div class="space-y-1 pl-6">
+							<Label for="ocr-interval">OCR interval (seconds)</Label>
+							<Input id="ocr-interval" class="max-w-24" bind:value={ocrInterval} disabled={busy} />
+						</div>
+					{/if}
+
+					<label
+						class="flex items-start gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-[11px] text-foreground"
+					>
+						<Checkbox bind:checked={rightsOk} disabled={busy} class="mt-0.5" />
+						<span class="leading-snug">
+							<span class="inline-flex items-center gap-1 font-medium"
+								><AlertTriangle class="size-3.5 text-amber-600 dark:text-amber-400" />
+								I have the right to download and dub this media</span
+							>
+						</span>
+					</label>
+				</div>
+			{/if}
 		</div>
 
 		{#if busy || status}
@@ -1128,22 +1017,14 @@
 
 		<Dialog.Footer class="shrink-0 gap-2 sm:justify-between">
 			<div class="flex gap-2">
-				{#if step === 'options' || listStack.length > 0}
+				{#if step === 'options'}
 					<Button
 						variant="ghost"
 						size="sm"
 						disabled={busy}
 						onclick={() => {
-							if (step === 'options') {
-								step = 'browse';
-								if (selected) void loadPreview(selected);
-								error = null;
-								return;
-							}
-							if (popListStack()) {
-								error = null;
-								return;
-							}
+							step = 'browse';
+							error = null;
 						}}
 					>
 						Back
@@ -1157,16 +1038,32 @@
 					<Button variant="outline" size="sm" onclick={() => onOpenChange(false)}>Close</Button>
 				{/if}
 				{#if step === 'browse'}
+					{#if selectedIsSeries}
+						<Button
+							size="sm"
+							variant="secondary"
+							disabled={!selected || busy}
+							onclick={() => openEpisodesDialog(selected)}
+						>
+							<ListVideo class="size-3.5" /> View episodes
+						</Button>
+					{/if}
+					{#if selected && !selectedIsSeries}
+						<Button
+							size="sm"
+							variant="secondary"
+							disabled={busy}
+							onclick={() => openPreviewDialog(selected!)}
+						>
+							<Eye class="size-3.5" /> Preview
+						</Button>
+					{/if}
 					<Button
 						size="sm"
-						disabled={!selected || busy}
-						onclick={() => void openSeriesOrConfirm()}
+						disabled={!selected || busy || selectedIsSeries}
+						onclick={() => useSelectedVideo()}
 					>
-						{#if selectedIsSeries}
-							Open episodes
-						{:else}
-							Use this video
-						{/if}
+						Use this video
 					</Button>
 				{:else}
 					<Button
@@ -1187,18 +1084,31 @@
 	</Dialog.Content>
 </Dialog.Root>
 
+<EpisodePickerDialog
+	bind:open={episodeDialogOpen}
+	series={episodeSeries}
+	onPickEpisode={onEpisodePicked}
+/>
+
+<GalleryPreviewDialog
+	bind:open={previewDialogOpen}
+	entry={previewEntry}
+	onUseVideo={(e) => useSelectedVideo(e)}
+	onViewEpisodes={(e) => openEpisodesDialog(e)}
+/>
+
 <style>
 	.gallery-body {
 		min-width: 0;
 	}
-	.gallery-shelves {
+	.gallery-categories {
 		scrollbar-width: thin;
 		max-width: 100%;
 	}
-	.gallery-shelves::-webkit-scrollbar {
+	.gallery-categories::-webkit-scrollbar {
 		height: 6px;
 	}
-	.gallery-shelves::-webkit-scrollbar-thumb {
+	.gallery-categories::-webkit-scrollbar-thumb {
 		background: color-mix(in oklab, var(--muted-foreground) 35%, transparent);
 		border-radius: 999px;
 	}

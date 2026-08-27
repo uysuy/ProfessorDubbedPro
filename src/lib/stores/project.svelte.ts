@@ -63,6 +63,10 @@ import {
 import type { SmartAlignPatch } from '$lib/utils/cue-smart-align';
 import { parseSrt } from '$lib/utils/srt';
 import { packLinesIntoCueSlots, splitKhmerSentences, estimateKhmerSpeechMs, planCuesFromScriptLines } from '$lib/utils/script-paste';
+import {
+	ensureWebCompatibleVideo,
+	fileSystemPathHint
+} from '$lib/utils/video-compat';
 
 /** Live Edge-TTS Khmer voices (reactive via voicesStore). */
 export function getVoices(): VoiceProfile[] {
@@ -172,6 +176,8 @@ let speakersLockingId = $state<string | null>(null);
 let savedVoicesTick = $state(0);
 /** Runtime waveform peaks for TTS clips (not persisted). */
 let ttsWaveforms = $state<Record<string, number[]>>({});
+/** Resampled peak cache keyed by cueId:barCount — avoids realloc on every timeline paint. */
+const ttsPeakCache = new Map<string, number[]>();
 /** VideoPreview registers the mixer invalidate hook here. */
 let ttsInvalidateHandler: ((cueId: string | null) => void) | null = null;
 let lastSavedAt = $state<string | null>(null);
@@ -218,6 +224,9 @@ function dropTtsWaveforms(ids: Iterable<string>) {
 		if (id in next) {
 			delete next[id];
 			changed = true;
+		}
+		for (const key of [...ttsPeakCache.keys()]) {
+			if (key.startsWith(`${id}:`)) ttsPeakCache.delete(key);
 		}
 		notifyTtsInvalidate(id);
 	}
@@ -597,18 +606,25 @@ export const projectStore = {
 	/** Waveform peaks for a TTS clip (real Edge audio when available). */
 	ttsPeaksForCue(cueId: string, widthPx: number, barWidth = 2): number[] {
 		const real = ttsWaveforms[cueId];
+		const count = Math.max(8, Math.min(80, Math.floor(widthPx / barWidth)));
 		if (real?.length) {
-			const count = Math.max(8, Math.floor(widthPx / barWidth));
 			if (real.length === count) return real;
-			// Resample cached peaks to the requested bar count.
+			const cacheKey = `${cueId}:${count}:${real.length}`;
+			const cached = ttsPeakCache.get(cacheKey);
+			if (cached) return cached;
 			const out = new Array<number>(count);
 			for (let i = 0; i < count; i++) {
 				const src = Math.min(real.length - 1, Math.floor((i / count) * real.length));
 				out[i] = real[src] ?? 0.1;
 			}
+			ttsPeakCache.set(cacheKey, out);
+			if (ttsPeakCache.size > 200) {
+				const first = ttsPeakCache.keys().next().value;
+				if (first) ttsPeakCache.delete(first);
+			}
 			return out;
 		}
-		return peaksForClip(`tts-${cueId}`, widthPx, barWidth);
+		return peaksForClip(`tts-${cueId}`, Math.min(widthPx, count * barWidth), barWidth);
 	},
 	get lastSavedAt() {
 		return lastSavedAt;
@@ -1205,6 +1221,7 @@ export const projectStore = {
 				t.role === 'dialogue' ? { ...t, language: nextSource } : t
 			)
 		});
+		ttsPeakCache.clear();
 		ttsWaveforms = {};
 		selectedCueIds = cues[0] ? [cues[0].id] : [];
 		selectionAnchorId = cues[0]?.id ?? null;
@@ -1273,6 +1290,7 @@ export const projectStore = {
 				t.role === 'dub' && khmer ? { ...t, language: 'km' } : t
 			)
 		});
+		ttsPeakCache.clear();
 		ttsWaveforms = {};
 		selectedCueIds = nextCues[0] ? [nextCues[0].id] : [];
 		selectionAnchorId = nextCues[0]?.id ?? null;
@@ -3009,6 +3027,7 @@ export const projectStore = {
 	 * Also extracts original audio waveform for the timeline track.
 	 * Pass `filesystemPath` when opened via the native dialog so FFmpeg can read it directly.
 	 * By default the project title follows the video file name.
+	 * Prefer `setVideoFromPath` / `openVideoFile` in Tauri so HEVC is auto-converted for preview.
 	 */
 	setVideoFromFile(
 		file: File,
@@ -3046,28 +3065,96 @@ export const projectStore = {
 		return true;
 	},
 
+	/**
+	 * Open a video File with WebView-safe codecs (HEVC → H.264) when running in Tauri.
+	 */
+	async openVideoFile(
+		file: File,
+		options?: { syncTitle?: boolean; recordHistory?: boolean; onStatus?: (msg: string) => void }
+	): Promise<boolean> {
+		if (classifyMediaFile(file) !== 'video') return false;
+		if (!isTauriRuntime()) {
+			return this.setVideoFromFile(file, null, options);
+		}
+		try {
+			options?.onStatus?.('Checking video codecs…');
+			const compat = await ensureWebCompatibleVideo({
+				videoPath: fileSystemPathHint(file),
+				videoFile: file,
+				onProgress: (p) => options?.onStatus?.(p.message)
+			});
+			return await this.setVideoFromPath(compat.path, {
+				syncTitle: options?.syncTitle,
+				recordHistory: options?.recordHistory,
+				sourcePathHint: fileSystemPathHint(file),
+				skipCompat: true,
+				compatNote: compat.converted ? compat.reason : null,
+				onStatus: options?.onStatus
+			});
+		} catch (err) {
+			console.warn('openVideoFile compat failed, falling back to blob URL', err);
+			options?.onStatus?.('Could not convert — trying original file');
+			return this.setVideoFromFile(file, fileSystemPathHint(file), options);
+		}
+	},
+
 	/** Load video from an absolute path (Tauri native open dialog). */
 	async setVideoFromPath(
 		path: string,
-		options?: { syncTitle?: boolean; recordHistory?: boolean }
+		options?: {
+			syncTitle?: boolean;
+			recordHistory?: boolean;
+			/** Keep original source path when preview uses a converted proxy. */
+			sourcePathHint?: string | null;
+			/** Skip HEVC→H.264 pass (already converted). */
+			skipCompat?: boolean;
+			compatNote?: string | null;
+			onStatus?: (msg: string) => void;
+		}
 	): Promise<boolean> {
-		const name = path.split(/[/\\]/).pop() || 'video.mp4';
+		let openPath = path.trim();
+		if (!openPath) return false;
+
+		let sourceHint = options?.sourcePathHint?.trim() || openPath;
+		let compatNote: string | null = options?.compatNote ?? null;
+
+		if (isTauriRuntime() && !options?.skipCompat) {
+			try {
+				options?.onStatus?.('Checking video codecs…');
+				const compat = await ensureWebCompatibleVideo({
+					videoPath: openPath,
+					onProgress: (p) => options?.onStatus?.(p.message)
+				});
+				if (compat.converted) {
+					compatNote = compat.reason ?? 'Converted for preview';
+					sourceHint = openPath;
+					openPath = compat.path;
+				}
+			} catch (err) {
+				console.warn('ensureWebCompatibleVideo failed', err);
+				options?.onStatus?.(
+					err instanceof Error ? err.message : 'Codec check failed — opening original'
+				);
+			}
+		}
+
+		const name = sourceHint.split(/[/\\]/).pop() || openPath.split(/[/\\]/).pop() || 'video.mp4';
 		try {
 			const { convertFileSrc } = await import('@tauri-apps/api/core');
-			const src = convertFileSrc(path);
+			const src = convertFileSrc(openPath);
 
 			revokeVideoUrl();
 			resetOriginalAudio();
-			videoPath = path;
+			videoPath = openPath;
 			videoFile = null;
 			videoUrl = src;
 
 			const asset = createMediaAsset({ name }, 'video', project.durationMs);
-			asset.path = path;
+			asset.path = openPath;
 			const otherAssets = project.assets.filter((a) => a.id !== project.videoAssetId);
 			const syncTitle = options?.syncTitle !== false;
 			if (syncTitle) {
-				sourceVideoPath = path;
+				sourceVideoPath = sourceHint;
 				sourceVideoFile = null;
 				sourceDurationMs = 0;
 			}
@@ -3087,6 +3174,9 @@ export const projectStore = {
 			playback.playheadMs = 0;
 			// Same Original Audio waveform path as File import.
 			void extractOriginalAudioFromSrc(src, name);
+			if (compatNote) {
+				options?.onStatus?.(compatNote);
+			}
 			return true;
 		} catch {
 			return false;
@@ -3356,7 +3446,7 @@ export const projectStore = {
 		if (!accepted) return 0;
 
 		if (videoFile) {
-			this.setVideoFromFile(videoFile);
+			await this.openVideoFile(videoFile);
 		}
 		if (added.length) {
 			project = touch({

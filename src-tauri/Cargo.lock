@@ -2552,6 +2552,7 @@ version = "0.2.1"
 dependencies = [
  "log",
  "msedge-tts",
+ "regex",
  "reqwest 0.12.28",
  "rustls",
  "serde",

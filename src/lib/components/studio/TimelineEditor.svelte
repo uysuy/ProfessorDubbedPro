@@ -62,9 +62,16 @@
 	let contentEl: HTMLDivElement | undefined = $state();
 	let playheadEl: HTMLDivElement | undefined = $state();
 	let playheadLabelEl: HTMLDivElement | undefined = $state();
+	let timecodeNowEl: HTMLSpanElement | undefined = $state();
+	/** Imperative snap guide (avoid re-rendering all clips while dragging). */
+	let snapGuideEl: HTMLDivElement | null = null;
 	let isScrubbing = $state(false);
 	/** Local scrub position — keeps the red line 1:1 with the pointer (like a slider thumb). */
 	let scrubMs = $state<number | null>(null);
+	/** Live scrub time — plain var so pointer moves don’t re-render every clip. */
+	let scrubMsLive = 0;
+	let scrubSeekAt = 0;
+	const SCRUB_SEEK_MS = 70;
 	/** Latest pointer X while scrubbing — drives edge auto-pan (Shift+wheel feel). */
 	let scrubPointerClientX = 0;
 	let scrubPanRaf = 0;
@@ -103,6 +110,8 @@
 	};
 
 	let clipDrag = $state<ClipDragState | null>(null);
+	/** Live drag geometry — mutated without $state reassignment while moving. */
+	let clipDragLive: ClipDragState | null = null;
 	let clipDragMoveRaf = 0;
 	let pendingDragClientX: number | null = null;
 
@@ -120,6 +129,8 @@
 	};
 
 	let clipTrim = $state<ClipTrimState | null>(null);
+	/** Live trim geometry — preview only; store commit happens on pointer-up. */
+	let clipTrimLive: ClipTrimState | null = null;
 	let clipTrimMoveRaf = 0;
 	let pendingTrimClientX: number | null = null;
 
@@ -434,6 +445,58 @@
 		return scrollEl?.clientHeight || 240;
 	}
 
+	function paintClipBox(
+		cueId: string,
+		startMs: number,
+		endMs: number,
+		trackKind?: 'subtitles' | 'tts'
+	) {
+		const root = scrollEl;
+		if (!root) return;
+		const selector = trackKind
+			? `[data-clip][data-cue-id="${CSS.escape(cueId)}"][data-track-kind="${trackKind}"]`
+			: `[data-clip][data-cue-id="${CSS.escape(cueId)}"]`;
+		const els = root.querySelectorAll(selector);
+		const left = msToX(startMs, layoutZoom);
+		const width = Math.max(1, msToX(Math.max(0, endMs - startMs), layoutZoom));
+		for (const node of els) {
+			const el = node as HTMLElement;
+			el.style.left = `${left}px`;
+			el.style.width = `${width}px`;
+			el.style.transform = '';
+		}
+	}
+
+	function paintSnapGuide(guideMs: number | null, snapKind: ClipDragState['snapKind']) {
+		let el = snapGuideEl;
+		if (guideMs == null) {
+			if (el) el.style.display = 'none';
+			return;
+		}
+		if (!el) {
+			el = document.createElement('div');
+			el.className = 'timeline-snap-guide pointer-events-none absolute top-0 z-[30]';
+			el.setAttribute('aria-hidden', 'true');
+			el.innerHTML =
+				'<span class="timeline-snap-cap"></span><span class="timeline-snap-label"></span>';
+			contentEl?.appendChild(el);
+			snapGuideEl = el;
+		}
+		el.style.display = '';
+		el.style.height = `${RULER_HEIGHT + tracksHeight}px`;
+		el.style.transform = `translate3d(${LABEL_WIDTH + Math.round(msToX(guideMs, zoom))}px, 0, 0)`;
+		el.classList.toggle('timeline-snap-guide-playhead', snapKind === 'playhead');
+		el.classList.toggle('timeline-snap-guide-edge', snapKind === 'edge');
+		const label = el.querySelector('.timeline-snap-label');
+		if (label) label.textContent = snapKind === 'playhead' ? 'Playhead' : 'Snap';
+	}
+
+	function clearSnapGuide() {
+		if (snapGuideEl) {
+			snapGuideEl.style.display = 'none';
+		}
+	}
+
 	function paintPlayhead(ms: number) {
 		if (!playheadEl) return;
 		const z = zoom;
@@ -443,14 +506,16 @@
 		const x = Math.round(msToX(ms, z) - scrollLeft);
 		playheadEl.style.transform = `translate3d(${x}px, 0, 0)`;
 		playheadEl.style.height = `${RULER_HEIGHT + tracksHeight}px`;
+		const tc = formatTimecode(ms, projectStore.current.fps);
 		if (playheadLabelEl) {
-			playheadLabelEl.textContent = formatTimecode(ms, projectStore.current.fps);
+			playheadLabelEl.textContent = tc;
 			const width = Math.max(timelineWidthPx(duration, z), viewportContentPx);
 			playheadLabelEl.classList.toggle(
 				'timeline-playhead-label-left',
 				msToX(ms, z) > width - 72
 			);
 		}
+		if (timecodeNowEl) timecodeNowEl.textContent = tc;
 	}
 
 	/**
@@ -544,15 +609,13 @@
 		},
 		trackKind: 'subtitles' | 'tts'
 	) {
-		if (clipTrim?.active && clipTrim.id === cue.id && clipTrim.trackKind === trackKind) {
-			return { startMs: clipTrim.startMs, endMs: clipTrim.endMs };
+		const trim = clipTrimLive?.active ? clipTrimLive : clipTrim?.active ? clipTrim : null;
+		if (trim && trim.id === cue.id && trim.trackKind === trackKind) {
+			return { startMs: trim.startMs, endMs: trim.endMs };
 		}
-		if (
-			clipDrag?.moved &&
-			clipDrag.id === cue.id &&
-			clipDrag.trackKind === trackKind
-		) {
-			return { startMs: clipDrag.startMs, endMs: clipDrag.endMs };
+		const drag = clipDragLive?.moved ? clipDragLive : clipDrag?.moved ? clipDrag : null;
+		if (drag && drag.id === cue.id && drag.trackKind === trackKind) {
+			return { startMs: drag.startMs, endMs: drag.endMs };
 		}
 		// TTS track: follow spoken Khmer length (and subtitle end), so Generate tails are visible.
 		if (trackKind === 'tts') {
@@ -566,26 +629,25 @@
 	}
 
 	function isClipPreview(cueId: string, trackKind: 'subtitles' | 'tts') {
-		return Boolean(
-			clipDrag?.moved && clipDrag.id === cueId && clipDrag.trackKind === trackKind
-		);
+		const d = clipDragLive?.moved ? clipDragLive : clipDrag?.moved ? clipDrag : null;
+		return Boolean(d && d.id === cueId && d.trackKind === trackKind);
 	}
 
 	function isClipTrimming(cueId: string, trackKind: 'subtitles' | 'tts') {
-		return Boolean(
-			clipTrim?.active && clipTrim.id === cueId && clipTrim.trackKind === trackKind
-		);
+		const t = clipTrimLive?.active ? clipTrimLive : clipTrim?.active ? clipTrim : null;
+		return Boolean(t && t.id === cueId && t.trackKind === trackKind);
 	}
 
 	function applyClipDragVisual(clientX: number) {
-		if (!clipDrag) return;
-		const dx = clientX - clipDrag.originClientX;
-		if (!clipDrag.moved && Math.abs(dx) < 6) return;
+		const drag = clipDragLive ?? clipDrag;
+		if (!drag) return;
+		const dx = clientX - drag.originClientX;
+		if (!drag.moved && Math.abs(dx) < 6) return;
 
 		const deltaMs = deltaXToMs(dx, zoom);
-		const rawStart = clipDrag.originStartMs + deltaMs;
+		const rawStart = drag.originStartMs + deltaMs;
 		const others = projectStore.current.cues
-			.filter((c) => c.id !== clipDrag!.id)
+			.filter((c) => c.id !== drag.id)
 			.map((c) => ({ startMs: c.startMs, endMs: c.endMs }));
 
 		let startMs: number;
@@ -595,7 +657,7 @@
 		if (snapOn) {
 			const snapped = snapCueStartMs({
 				startMs: rawStart,
-				durationMs: clipDrag.durationMs,
+				durationMs: drag.durationMs,
 				timelineDurationMs: duration,
 				zoom,
 				playheadMs: playback.playheadMs,
@@ -611,18 +673,27 @@
 						? 'playhead'
 						: 'edge';
 		} else {
-			const maxStart = Math.max(0, duration - clipDrag.durationMs);
+			const maxStart = Math.max(0, duration - drag.durationMs);
 			startMs = Math.max(0, Math.min(maxStart, Math.round(rawStart)));
 		}
 
-		clipDrag = {
-			...clipDrag,
-			moved: true,
-			startMs,
-			endMs: startMs + clipDrag.durationMs,
-			guideMs,
-			snapKind
-		};
+		const endMs = startMs + drag.durationMs;
+		const firstMove = !drag.moved;
+
+		drag.moved = true;
+		drag.startMs = startMs;
+		drag.endMs = endMs;
+		drag.guideMs = guideMs;
+		drag.snapKind = snapKind;
+		clipDragLive = drag;
+
+		// One $state touch to flip dragging/ghost classes — then paint imperatively.
+		if (firstMove && clipDrag) {
+			clipDrag = { ...drag };
+		}
+
+		paintClipBox(drag.id, startMs, endMs, drag.trackKind);
+		paintSnapGuide(guideMs, snapKind);
 	}
 
 	function seekFromClientX(clientX: number, immediate = false) {
@@ -630,15 +701,22 @@
 		const rect = scrollEl.getBoundingClientRect();
 		const x = Math.max(0, clientX - rect.left + scrollEl.scrollLeft - LABEL_WIDTH);
 		const ms = xToMs(x, zoom, duration);
-		// Always drive the program monitor via seekMedia — do not thrash the
-		// Svelte store every pointer move (that delayed video seeks by seconds).
-		setVisualPlayheadMs(ms, { seekMedia: true });
 		paintPlayhead(ms);
+		scrubMsLive = ms;
+
 		if (isScrubbing) {
-			scrubMs = ms;
+			const now = performance.now();
+			const shouldSeek = immediate || now - scrubSeekAt >= SCRUB_SEEK_MS;
+			if (shouldSeek) {
+				scrubSeekAt = now;
+				setVisualPlayheadMs(ms, { seekMedia: true });
+			} else {
+				setVisualPlayheadMs(ms, { seekMedia: false });
+			}
 			if (immediate) projectStore.setPlayhead(ms);
 			return;
 		}
+		setVisualPlayheadMs(ms, { seekMedia: true });
 		projectStore.setPlayhead(ms);
 	}
 
@@ -717,7 +795,7 @@
 		if (activeTool === 'blade') {
 			e.preventDefault();
 			seekFromClientX(e.clientX, true);
-			const cutMs = scrubMs ?? playback.playheadMs;
+			const cutMs = scrubMsLive || getVisualPlayheadMs() || playback.playheadMs;
 			void projectStore.splitCuesAtMs(cutMs).then((n) => {
 				if (n > 0) {
 					dndStore.flash(
@@ -801,12 +879,11 @@
 		isScrubbing = false;
 		setTimelineScrubbing(false);
 		stopScrubEdgePan();
-		if (scrubMs != null) {
-			setVisualPlayheadMs(scrubMs, { seekMedia: true });
-			projectStore.setPlayhead(scrubMs);
-			paintPlayhead(scrubMs);
-			scrubMs = null;
-		}
+		const ms = scrubMsLive || getVisualPlayheadMs();
+		setVisualPlayheadMs(ms, { seekMedia: true });
+		projectStore.setPlayhead(ms);
+		paintPlayhead(ms);
+		scrubMs = null;
 		try {
 			e.currentTarget.releasePointerCapture(e.pointerId);
 		} catch {
@@ -1089,7 +1166,7 @@
 		if (mode !== 'single') return;
 
 		const durationMs = Math.max(1, endMs - startMs);
-		clipDrag = {
+		const next: ClipDragState = {
 			id: cueId,
 			trackKind,
 			startMs,
@@ -1102,6 +1179,8 @@
 			snapKind: null,
 			pointerId: e.pointerId
 		};
+		clipDrag = next;
+		clipDragLive = next;
 		try {
 			e.currentTarget.setPointerCapture(e.pointerId);
 		} catch {
@@ -1124,7 +1203,6 @@
 
 	function onClipPointerUp(e: PointerEvent) {
 		if (!clipDrag || e.pointerId !== clipDrag.pointerId) return;
-		const drag = clipDrag;
 
 		if (clipDragMoveRaf) {
 			cancelAnimationFrame(clipDragMoveRaf);
@@ -1134,7 +1212,10 @@
 			applyClipDragVisual(pendingDragClientX);
 			pendingDragClientX = null;
 		}
+		const drag = clipDragLive ?? clipDrag;
 		clipDrag = null;
+		clipDragLive = null;
+		clearSnapGuide();
 
 		if (drag.moved && drag.trackKind === 'subtitles') {
 			projectStore.moveCueTiming(drag.id, drag.startMs);
@@ -1151,52 +1232,43 @@
 	}
 
 	function applyClipTrimVisual(clientX: number) {
-		if (!clipTrim) return;
-		const dx = clientX - clipTrim.originClientX;
-		if (!clipTrim.active && Math.abs(dx) < 2) return;
+		const trim = clipTrimLive ?? clipTrim;
+		if (!trim) return;
+		const dx = clientX - trim.originClientX;
+		if (!trim.active && Math.abs(dx) < 2) return;
 
 		const deltaMs = deltaXToMs(dx, zoom);
 		const minDur = Math.max(MIN_TRIM_DURATION_MS, deltaXToMs(14, zoom));
-		let nextStart = clipTrim.originStartMs;
-		let nextEnd = clipTrim.originEndMs;
+		let nextStart = trim.originStartMs;
+		let nextEnd = trim.originEndMs;
 
-		if (clipTrim.edge === 'start') {
+		if (trim.edge === 'start') {
 			nextStart = Math.max(
 				0,
-				Math.min(clipTrim.originEndMs - minDur, clipTrim.originStartMs + deltaMs)
+				Math.min(trim.originEndMs - minDur, trim.originStartMs + deltaMs)
 			);
 		} else {
 			nextEnd = Math.min(
 				duration,
-				Math.max(clipTrim.originStartMs + minDur, clipTrim.originEndMs + deltaMs)
+				Math.max(trim.originStartMs + minDur, trim.originEndMs + deltaMs)
 			);
 		}
 
-		clipTrim = {
-			...clipTrim,
-			active: true,
-			startMs: Math.round(nextStart),
-			endMs: Math.round(nextEnd)
-		};
+		const startMs = Math.round(nextStart);
+		const endMs = Math.round(nextEnd);
+		const firstActive = !trim.active;
 
-		// Live-sync subtitle table + push neighbors so clips never overlap.
-		if (clipTrim.trackKind === 'subtitles') {
-			projectStore.trimCuePushNeighbors(
-				clipTrim.id,
-				clipTrim.edge,
-				clipTrim.startMs,
-				clipTrim.endMs,
-				minDur
-			);
-			const committed = projectStore.current.cues.find((c) => c.id === clipTrim!.id);
-			if (committed) {
-				clipTrim = {
-					...clipTrim,
-					startMs: committed.startMs,
-					endMs: committed.endMs
-				};
-			}
+		trim.active = true;
+		trim.startMs = startMs;
+		trim.endMs = endMs;
+		clipTrimLive = trim;
+
+		// One reactive flip for trimming classes; geometry is painted imperatively.
+		if (firstActive && clipTrim) {
+			clipTrim = { ...trim };
 		}
+
+		paintClipBox(trim.id, startMs, endMs, trim.trackKind);
 	}
 
 	function onTrimPointerDown(
@@ -1215,8 +1287,10 @@
 		projectStore.selectCueAt(cueId);
 		revealCueInTable(cueId);
 		clipDrag = null;
+		clipDragLive = null;
+		clearSnapGuide();
 
-		clipTrim = {
+		const next: ClipTrimState = {
 			id: cueId,
 			trackKind,
 			edge,
@@ -1228,6 +1302,8 @@
 			active: false,
 			pointerId: e.pointerId
 		};
+		clipTrim = next;
+		clipTrimLive = next;
 
 		try {
 			e.currentTarget.setPointerCapture(e.pointerId);
@@ -1260,10 +1336,11 @@
 			pendingTrimClientX = null;
 		}
 
-		const trim = clipTrim;
+		const trim = clipTrimLive ?? clipTrim;
 		clipTrim = null;
+		clipTrimLive = null;
 
-		// Final commit for subtitles (neighbors already pushed during drag).
+		// Commit once — live preview never rewrote the store (keeps timeline smooth).
 		if (trim.trackKind === 'subtitles' && trim.active) {
 			const minDur = Math.max(MIN_TRIM_DURATION_MS, deltaXToMs(14, zoom));
 			projectStore.trimCuePushNeighbors(
@@ -1579,7 +1656,9 @@
 
 			<!-- Center timecode -->
 			<div class="timeline-tc" aria-live="polite">
-				<span class="timeline-tc-now">{formatTimecode(displayMs, projectStore.current.fps)}</span>
+				<span class="timeline-tc-now" bind:this={timecodeNowEl}
+					>{formatTimecode(displayMs, projectStore.current.fps)}</span
+				>
 				<span class="timeline-tc-sep">/</span>
 				<span class="timeline-tc-dur">{formatTimecode(duration, projectStore.current.fps)}</span>
 			</div>
@@ -1996,6 +2075,7 @@
 										type="button"
 										data-clip
 										data-cue-id={cue.id}
+										data-track-kind="subtitles"
 										aria-pressed={selected}
 										class={[
 											'timeline-clip absolute overflow-hidden rounded-none border px-1.5 text-left',
@@ -2087,7 +2167,11 @@
 										1,
 										msToX(Math.max(0, cue.endMs - cue.startMs), layoutZoom)
 									)}
-									{@const peaks = projectStore.ttsPeaksForCue(cue.id, Math.max(40, width), 2)}
+									{@const peaks = projectStore.ttsPeaksForCue(
+										cue.id,
+										Math.min(160, Math.max(40, width)),
+										2
+									)}
 									{@const playing = projectStore.isCuePlaying(cue.id)}
 									{@const selected = projectStore.selectedCueIds.includes(cue.id)}
 									{@const moving = isClipPreview(cue.id, 'tts')}
@@ -2107,6 +2191,7 @@
 										role="group"
 										data-clip
 										data-cue-id={cue.id}
+										data-track-kind="tts"
 										data-tts-clip="true"
 										draggable="true"
 										aria-pressed={selected}
@@ -2228,7 +2313,7 @@
 									{@const displayPeaks = resamplePeaks(
 										originalAudio.peaks,
 										Math.min(
-											Math.max(originalAudio.peaks.length, 64),
+											240,
 											Math.max(64, Math.ceil(Math.max(1, originalWidthPx) / 2))
 										)
 									)}
@@ -2268,23 +2353,7 @@
 					</div>
 				{/each}
 
-				<!-- Magnetic snap guide (content-space; temporary while dragging). -->
-				{#if clipDrag?.moved && clipDrag.guideMs != null}
-					<div
-						class="timeline-snap-guide pointer-events-none absolute top-0 z-[30]"
-						class:timeline-snap-guide-playhead={clipDrag.snapKind === 'playhead'}
-						class:timeline-snap-guide-edge={clipDrag.snapKind === 'edge'}
-						style="transform: translate3d({LABEL_WIDTH +
-							Math.round(msToX(clipDrag.guideMs, zoom))}px, 0, 0); height: {RULER_HEIGHT +
-							tracksHeight}px;"
-						aria-hidden="true"
-					>
-						<span class="timeline-snap-cap"></span>
-						<span class="timeline-snap-label">
-							{clipDrag.snapKind === 'playhead' ? 'Playhead' : 'Snap'}
-						</span>
-					</div>
-				{/if}
+				<!-- Snap guide is painted imperatively during drag (see paintSnapGuide). -->
 
 				{#if marquee?.moved}
 					{@const leftMs = Math.min(marquee.originMs, marquee.currentMs)}
@@ -2963,23 +3032,19 @@
 		outline: 1px solid transparent;
 		outline-offset: 0;
 		box-shadow: none;
-		transition:
-			outline-color 80ms ease,
-			filter 80ms ease,
-			opacity 80ms ease;
+		transition: outline-color 80ms ease, opacity 80ms ease;
 	}
 
 	.timeline-content.timeline-has-selection .timeline-clip:not(.timeline-clip-selected):not(
 			.timeline-clip-dragging
 		):not(.timeline-clip-original):not(.timeline-clip-video) {
 		opacity: 0.72;
-		filter: saturate(0.9);
 	}
 
 	.timeline-clip:hover:not(.timeline-clip-dragging):not(.timeline-clip-trimming):not(
 			.timeline-clip-original
 		):not(.timeline-clip-video) {
-		filter: brightness(1.08);
+		opacity: 0.95;
 		transform: none;
 		box-shadow: none;
 	}
@@ -2996,17 +3061,25 @@
 			.timeline-clip-original
 		):not(.timeline-clip-video):hover {
 		opacity: 0.9;
-		filter: brightness(1.08);
 	}
 
 	.timeline-clip:active:not(.timeline-clip-dragging) {
 		cursor: grabbing;
 		transform: none;
-		filter: brightness(0.96);
+		opacity: 0.88;
 	}
 
-	.timeline-content.timeline-clip-moving .timeline-clip:not(.timeline-clip-dragging) {
-		transition: opacity 80ms ease, filter 80ms ease;
+	/* While dragging/trimming/zooming: no filter/transition thrash on many clips. */
+	.timeline-content.timeline-clip-moving .timeline-clip,
+	.timeline-content.timeline-zoom-animating .timeline-clip {
+		filter: none !important;
+		transition: none !important;
+	}
+
+	.timeline-content.timeline-clip-moving .timeline-clip:not(.timeline-clip-dragging):not(
+			.timeline-clip-trimming
+		) {
+		opacity: 0.85;
 	}
 
 	.timeline-clip-ghost {
@@ -3025,20 +3098,20 @@
 	.timeline-clip-dragging {
 		z-index: 20 !important;
 		opacity: 0.95 !important;
-		filter: brightness(1.1);
+		filter: none;
 		transform: none;
 		box-shadow: none !important;
 		outline: 1px solid #e10600 !important;
 		outline-offset: 0;
 		cursor: grabbing;
 		transition: none !important;
-		will-change: left;
+		will-change: left, width;
 	}
 
 	.timeline-clip-trimming {
 		z-index: 21 !important;
 		opacity: 1 !important;
-		filter: brightness(1.06);
+		filter: none;
 		transform: none;
 		box-shadow: none !important;
 		outline: 1px solid #e10600 !important;

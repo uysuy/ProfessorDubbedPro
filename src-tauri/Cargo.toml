@@ -27,4 +27,5 @@ uuid = { version = "1", features = ["v4"] }
 # rustls-tls alone can enable both aws-lc-rs and ring → CryptoProvider panic on TTS.
 # Use no-provider + install ring explicitly in lib.rs at startup.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots-no-provider"] }
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
