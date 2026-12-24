@@ -1,6 +1,10 @@
 import { projectStore } from '$lib/stores/project.svelte';
 import { dndStore } from '$lib/stores/dnd.svelte';
-import { preferencesStore, whisperModelFileName } from '$lib/stores/preferences.svelte';
+import {
+	preferencesStore,
+	normalizeSourceLanguage,
+	whisperModelFileName
+} from '$lib/stores/preferences.svelte';
 import {
 	asrEngineLabel,
 	cancelLocalTranscription,
@@ -55,7 +59,7 @@ function cleanSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
 }
 
 /**
- * Auto transcription (Extract Subs) — FunASR for Chinese by default, Whisper fallback.
+ * Auto transcription (Extract Subs) — FunASR for Chinese, Whisper for English, Whisper fallback.
  */
 export const transcriptionStore = {
 	get isTranscribing() {
@@ -81,7 +85,7 @@ export const transcriptionStore = {
 
 	/**
 	 * Transcribe the current video's original audio into subtitle cues.
-	 * Chinese → FunASR (SenseVoice) by default; Whisper on failure / non-Chinese.
+	 * Chinese → FunASR (SenseVoice); English → Whisper. Whisper on FunASR failure.
 	 */
 	async extractSubs(): Promise<number> {
 		if (isTranscribing) return 0;
@@ -100,12 +104,15 @@ export const transcriptionStore = {
 		progress = 1;
 		lastEngine = null;
 		const enginePref = preferencesStore.asrEngine;
+		const sourceLanguage = normalizeSourceLanguage(projectStore.current.sourceLanguage);
 		message =
 			enginePref === 'whisper'
 				? `Starting Whisper (${preferencesStore.whisperModel})…`
 				: enginePref === 'funasr'
 					? `Starting FunASR (${preferencesStore.funasrModel})…`
-					: 'Starting ASR (FunASR for Chinese)…';
+					: sourceLanguage === 'en'
+						? 'Starting ASR (Whisper for English)…'
+						: 'Starting ASR (FunASR for Chinese)…';
 		error = null;
 		projectStore.setVideoTool('subs');
 
@@ -113,7 +120,7 @@ export const transcriptionStore = {
 			const result = await runLocalTranscription({
 				videoPath: projectStore.videoPath,
 				videoFile: projectStore.videoFile,
-				language: 'zh',
+				language: sourceLanguage,
 				model: whisperModelFileName(preferencesStore.whisperModel),
 				engine: preferencesStore.asrEngine,
 				funasrModel: preferencesStore.funasrModel,
@@ -131,7 +138,7 @@ export const transcriptionStore = {
 			}
 
 			const n = projectStore.applyTranscriptSegments(segments, {
-				sourceLanguage: result.language || 'zh'
+				sourceLanguage: result.language || sourceLanguage
 			});
 			progress = 100;
 			const dropped = Math.max(0, rawCount - segments.length);

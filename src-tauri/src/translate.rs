@@ -12,7 +12,7 @@ const GOOGLE_DELAY_MS: u64 = 40;
 #[serde(rename_all = "camelCase")]
 pub struct TranslateTextsArgs {
 	pub texts: Vec<String>,
-	/// Source language hint, e.g. `zh`, `zh-Hans`, `zh-CN`. Empty = auto/zh-Hans.
+	/// Source language hint, e.g. `zh`, `zh-Hans`, `zh-CN`, `en`. Empty = auto/zh-Hans.
 	#[serde(default)]
 	pub from: String,
 	/// Target language, e.g. `km`.
@@ -60,6 +60,20 @@ pub struct TranslateTextsResult {
 	pub warning: Option<String>,
 }
 
+fn is_chinese_from(from: &str) -> bool {
+	let f = from.trim().to_lowercase();
+	f.is_empty()
+		|| f == "zh"
+		|| f == "chinese"
+		|| f == "cmn"
+		|| f.starts_with("zh-")
+}
+
+fn is_english_from(from: &str) -> bool {
+	let f = from.trim().to_lowercase();
+	f == "en" || f == "english" || f.starts_with("en-")
+}
+
 fn normalize_azure_from(from: &str) -> String {
 	let f = from.trim().to_lowercase();
 	if f.is_empty() || f == "zh" || f.starts_with("zh-cn") || f.starts_with("zh-hans") {
@@ -67,6 +81,9 @@ fn normalize_azure_from(from: &str) -> String {
 	}
 	if f.starts_with("zh-tw") || f.starts_with("zh-hant") {
 		return "zh-Hant".into();
+	}
+	if is_english_from(from) {
+		return "en".into();
 	}
 	from.trim().to_string()
 }
@@ -78,6 +95,9 @@ fn normalize_google_from(from: &str) -> String {
 	}
 	if f.starts_with("zh-tw") || f.starts_with("zh-hant") {
 		return "zh-TW".into();
+	}
+	if is_english_from(from) {
+		return "en".into();
 	}
 	from.trim().to_string()
 }
@@ -167,6 +187,25 @@ const LLM_GLOSSARY_REMINDER: &str = r#"Glossary reminder — apply strictly (mod
 小三=ស្រីក្រៅ | 保底=ប្រាក់ធានា | 底薪=ប្រាក់ខែគោល | 升单=ការឡើងបញ្ជាទិញ | 高手=អ្នកខ្លាំង | 小气=កំណាញ់ | 店长=អ្នកគ្រប់គ្រងហាង | 成交=លក់បាន | 提成=កម្រៃលក់ | 起盘=ចាប់ផ្តើមលក់ឡើងវិញ | 老店新开=បើកហាងចាស់ជាថ្មី | 渣男=ប្រុសអាក្រក់ | 备胎=ជម្រើសបម្រុង | 打工人=បុគ្គលិកធម្មតា
 Never: 小三→ម្ចាស់ស្រី | 高手→ថ្នាក់អនុបណ្ឌិត | 小气→ឆេវឆាវ. Keep negation (怎么可能) unflipped.
 "#;
+
+const LLM_SYSTEM_PROMPT_EN: &str = r#"You are a professional English-to-Khmer subtitle translator for film, drama, livestream, and short-video dubbing (lip-sync).
+
+Rules:
+- Translate each numbered English line into natural, fluent spoken Khmer.
+- Keep meaning accurate — especially slang, sarcasm, jokes, and business jargon.
+- Preserve negation and rhetoric. Never flip yes/no meaning.
+- Prefer concise spoken Khmer that fits lip-sync timing. Avoid padding or stiff literary Khmer.
+- Be consistent: the same English phrase → the same Khmer wording in the batch.
+- Do not add explanations, notes, romanization, Chinese, or English.
+- Return ONLY a numbered list of Khmer translations matching the input numbers (1., 2., 3., …)."#;
+
+fn llm_system_prompt(from: &str) -> &'static str {
+	if is_english_from(from) {
+		LLM_SYSTEM_PROMPT_EN
+	} else {
+		LLM_SYSTEM_PROMPT
+	}
+}
 
 fn default_model_for(provider: &str) -> &'static str {
 	match provider {
@@ -305,11 +344,18 @@ fn is_quota_exhausted(msg: &str) -> bool {
 		|| lower.contains("code\":429")
 }
 
-fn build_numbered_user_prompt(texts: &[String]) -> String {
-	let mut out = String::from(LLM_GLOSSARY_REMINDER);
-	out.push_str(
-		"\nTranslate these Chinese subtitle lines into Khmer. Reply with the same numbers only:\n\n",
-	);
+fn build_numbered_user_prompt(from: &str, texts: &[String]) -> String {
+	let mut out = String::new();
+	if is_english_from(from) {
+		out.push_str(
+			"Translate these English subtitle lines into Khmer. Reply with the same numbers only:\n\n",
+		);
+	} else {
+		out.push_str(LLM_GLOSSARY_REMINDER);
+		out.push_str(
+			"\nTranslate these Chinese subtitle lines into Khmer. Reply with the same numbers only:\n\n",
+		);
+	}
 	for (i, t) in texts.iter().enumerate() {
 		out.push_str(&format!("{}. {}\n", i + 1, t.trim()));
 	}
@@ -342,6 +388,14 @@ fn normalize_zh_source(text: &str) -> String {
 
 fn normalize_batch(texts: &[String]) -> Vec<String> {
 	texts.iter().map(|t| normalize_zh_source(t)).collect()
+}
+
+fn normalize_batch_for(from: &str, texts: &[String]) -> Vec<String> {
+	if is_chinese_from(from) {
+		normalize_batch(texts)
+	} else {
+		texts.iter().map(|t| t.trim().to_string()).collect()
+	}
 }
 
 /// Expand Chinese slang into clearer Mandarin before Azure/Google Fast MT.
@@ -396,6 +450,14 @@ fn expand_zh_slang_for_mt(text: &str) -> String {
 
 fn expand_batch_for_fast_mt(texts: &[String]) -> Vec<String> {
 	texts.iter().map(|t| expand_zh_slang_for_mt(t)).collect()
+}
+
+fn expand_batch_for(from: &str, texts: &[String]) -> Vec<String> {
+	if is_chinese_from(from) {
+		expand_batch_for_fast_mt(texts)
+	} else {
+		texts.to_vec()
+	}
 }
 
 /// Source-aware post-edit: force preferred Khmer when Chinese triggers are present.
@@ -518,8 +580,12 @@ fn is_bad_km_translation(source: &str, translated: &str) -> bool {
 	!s.is_empty() && t == s
 }
 
-fn finalize_translations(sources: &[String], translations: Vec<String>) -> Vec<String> {
-	enforce_batch(sources, translations)
+fn finalize_translations(from: &str, sources: &[String], translations: Vec<String>) -> Vec<String> {
+	if is_chinese_from(from) {
+		enforce_batch(sources, translations)
+	} else {
+		translations
+	}
 }
 
 /// After MT/LLM, blank out Chinese-echo lines when target is Khmer (caller may Fast-retry).
@@ -696,6 +762,7 @@ fn translate_openai_compatible(
 	endpoint: &str,
 	api_key: &str,
 	model: &str,
+	from: &str,
 	texts: &[String],
 ) -> Result<Vec<String>, String> {
 	with_retries("LLM", |_| {
@@ -703,8 +770,8 @@ fn translate_openai_compatible(
 			"model": model,
 			"temperature": 0.2,
 			"messages": [
-				{ "role": "system", "content": LLM_SYSTEM_PROMPT },
-				{ "role": "user", "content": build_numbered_user_prompt(texts) }
+				{ "role": "system", "content": llm_system_prompt(from) },
+				{ "role": "user", "content": build_numbered_user_prompt(from, texts) }
 			]
 		});
 
@@ -739,6 +806,7 @@ fn translate_gemini(
 	client: &reqwest::blocking::Client,
 	api_key: &str,
 	model: &str,
+	from: &str,
 	texts: &[String],
 ) -> Result<Vec<String>, String> {
 	with_retries("Gemini", |_| {
@@ -749,8 +817,8 @@ fn translate_gemini(
 		);
 		let prompt = format!(
 			"{}\n\n{}",
-			LLM_SYSTEM_PROMPT,
-			build_numbered_user_prompt(texts)
+			llm_system_prompt(from),
+			build_numbered_user_prompt(from, texts)
 		);
 		let body = serde_json::json!({
 			"contents": [{
@@ -791,13 +859,14 @@ fn translate_gemini_resolved(
 	client: &reqwest::blocking::Client,
 	api_key: &str,
 	preferred_model: &str,
+	from: &str,
 	texts: &[String],
 	discovered: &[String],
 ) -> Result<(Vec<String>, String), String> {
 	let candidates = gemini_model_candidates(preferred_model, discovered);
 	let mut last_err = String::new();
 	for model in &candidates {
-		match translate_gemini(client, api_key, model, texts) {
+		match translate_gemini(client, api_key, model, from, texts) {
 			Ok(out) => {
 				if model != preferred_model && !preferred_model.is_empty() {
 					log::info!("Gemini model `{preferred_model}` unavailable; using `{model}`");
@@ -827,6 +896,7 @@ fn translate_gemini_resolved(
 
 fn translate_llm(
 	texts: &[String],
+	from: &str,
 	provider: &str,
 	api_key: &str,
 	model_override: &str,
@@ -882,6 +952,7 @@ fn translate_llm(
 				"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
 				key,
 				&model,
+				from,
 				chunk,
 			)?,
 			"gemini" => {
@@ -889,6 +960,7 @@ fn translate_llm(
 					&client,
 					key,
 					&used_gemini_model,
+					from,
 					chunk,
 					&gemini_discovered,
 				)?;
@@ -900,6 +972,7 @@ fn translate_llm(
 				"https://api.deepseek.com/chat/completions",
 				key,
 				&model,
+				from,
 				chunk,
 			)?,
 		};
@@ -1090,14 +1163,15 @@ fn translate_google(
 }
 
 fn finalize_for_target(
+	from: &str,
 	to: &str,
 	sources: &[String],
 	translations: Vec<String>,
 ) -> Vec<String> {
-	scrub_non_khmer_when_target_km(to, sources, finalize_translations(sources, translations))
+	scrub_non_khmer_when_target_km(to, sources, finalize_translations(from, sources, translations))
 }
 
-/// Re-translate blanked (Chinese-echo) rows with Fast MT when target is Khmer.
+/// Re-translate blanked (source-echo) rows with Fast MT when target is Khmer.
 fn fill_bad_km_with_fast(
 	client: &reqwest::blocking::Client,
 	args: &TranslateTextsArgs,
@@ -1115,7 +1189,7 @@ fn fill_bad_km_with_fast(
 	}
 
 	let subset: Vec<String> = bad.iter().map(|&i| sources[i].clone()).collect();
-	let fast_texts = expand_batch_for_fast_mt(&subset);
+	let fast_texts = expand_batch_for(&args.from, &subset);
 	let key = args.azure_key.trim();
 	let filled = if !key.is_empty() {
 		match translate_azure(
@@ -1132,7 +1206,7 @@ fn fill_bad_km_with_fast(
 	} else {
 		translate_google(client, &fast_texts, &args.from, &args.to)?
 	};
-	let filled = finalize_for_target(&args.to, &subset, filled);
+	let filled = finalize_for_target(&args.from, &args.to, &subset, filled);
 
 	for (k, &i) in bad.iter().enumerate() {
 		if let Some(t) = filled.get(k) {
@@ -1154,23 +1228,24 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 	}
 
 	// Normalize ASR slips, then keep this batch as the glossary enforcement source.
-	let sources = normalize_batch(&args.texts);
+	let sources = normalize_batch_for(&args.from, &args.texts);
 	let quality = args.quality.trim().to_ascii_lowercase();
 	if quality == "high" || quality == "llm" {
 		match translate_llm(
 			&sources,
+			&args.from,
 			&args.llm_provider,
 			&args.llm_api_key,
 			&args.llm_model,
 		) {
 			Ok((translations, provider)) => {
-				let translations = finalize_for_target(&args.to, &sources, translations);
+				let translations = finalize_for_target(&args.from, &args.to, &sources, translations);
 				let client = http_client()?;
 				let (translations, repaired) =
 					fill_bad_km_with_fast(&client, &args, &sources, translations)?;
 				let warning = if repaired > 0 {
 					Some(format!(
-						"{repaired} line(s) came back as Chinese from High Quality — retranslated with Fast."
+						"{repaired} line(s) came back untranslated from High Quality — retranslated with Fast."
 					))
 				} else {
 					None
@@ -1192,7 +1267,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 					"High Quality failed — used Fast instead. {llm_err}"
 				));
 				let client = http_client()?;
-				let fast_texts = expand_batch_for_fast_mt(&sources);
+				let fast_texts = expand_batch_for(&args.from, &sources);
 				let key = args.azure_key.trim();
 				if !key.is_empty() {
 					if let Ok(translations) = translate_azure(
@@ -1204,7 +1279,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 						&args.azure_region,
 					) {
 						return Ok(TranslateTextsResult {
-							translations: finalize_for_target(&args.to, &sources, translations),
+							translations: finalize_for_target(&args.from, &args.to, &sources, translations),
 							provider: "azure".into(),
 							warning,
 						});
@@ -1215,7 +1290,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 						format!("{llm_err} — Fast fallback also failed: {fast_err}")
 					})?;
 				return Ok(TranslateTextsResult {
-					translations: finalize_for_target(&args.to, &sources, translations),
+					translations: finalize_for_target(&args.from, &args.to, &sources, translations),
 					provider: "google".into(),
 					warning,
 				});
@@ -1225,7 +1300,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 
 	let client = http_client()?;
 	let key = args.azure_key.trim();
-	let fast_texts = expand_batch_for_fast_mt(&sources);
+	let fast_texts = expand_batch_for(&args.from, &sources);
 
 	if !key.is_empty() {
 		match translate_azure(
@@ -1238,7 +1313,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 		) {
 			Ok(translations) => {
 				return Ok(TranslateTextsResult {
-					translations: finalize_for_target(&args.to, &sources, translations),
+					translations: finalize_for_target(&args.from, &args.to, &sources, translations),
 					provider: "azure".into(),
 					warning: None,
 				});
@@ -1250,7 +1325,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 						format!("{azure_err} — Google fallback also failed: {google_err}")
 					})?;
 				return Ok(TranslateTextsResult {
-					translations: finalize_for_target(&args.to, &sources, translations),
+					translations: finalize_for_target(&args.from, &args.to, &sources, translations),
 					provider: "google".into(),
 					warning: Some(format!("Azure failed — used Google. {azure_err}")),
 				});
@@ -1260,7 +1335,7 @@ fn translate_blocking(args: TranslateTextsArgs) -> Result<TranslateTextsResult, 
 
 	let translations = translate_google(&client, &fast_texts, &args.from, &args.to)?;
 	Ok(TranslateTextsResult {
-		translations: finalize_for_target(&args.to, &sources, translations),
+		translations: finalize_for_target(&args.from, &args.to, &sources, translations),
 		provider: "google".into(),
 		warning: None,
 	})

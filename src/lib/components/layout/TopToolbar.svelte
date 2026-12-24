@@ -9,7 +9,11 @@
 	import { projectStore, playback } from '$lib/stores/project.svelte';
 	import { autosaveStore } from '$lib/stores/autosave.svelte';
 	import { studioUi } from '$lib/stores/studio-ui.svelte';
-	import { languageLabel, normalizeDubLanguage } from '$lib/stores/preferences.svelte';
+	import {
+		languageLabel,
+		normalizeDubLanguage,
+		sourceLanguageCode
+	} from '$lib/stores/preferences.svelte';
 	import { dndStore } from '$lib/stores/dnd.svelte';
 	import { transcriptionStore } from '$lib/stores/transcription.svelte';
 	import { tempoStore } from '$lib/stores/tempo.svelte';
@@ -60,9 +64,7 @@
 	const macLayout = $derived(platform === 'macos');
 	const isDirty = $derived(projectStore.isDirty);
 	const autoSaveHint = $derived(autosaveStore.indicatorLabel);
-	const sourceCode = $derived(
-		(projectStore.current.sourceLanguage || 'en').toUpperCase().slice(0, 2)
-	);
+	const sourceCode = $derived(sourceLanguageCode(projectStore.current.sourceLanguage));
 	const targetCode = $derived(
 		normalizeDubLanguage(projectStore.current.targetLanguage).toUpperCase()
 	);

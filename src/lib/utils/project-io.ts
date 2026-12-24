@@ -14,6 +14,7 @@ import { createTitleLiverClip } from '$lib/utils/title-liver';
 import { DEFAULT_EDGE_VOICE_ID } from '$lib/tts/edge-voices';
 import { voiceIdForEngineGender } from '$lib/tts/voice-engine';
 import type { TtsEngineId } from '$lib/tts/types';
+import { normalizeSourceLanguage } from '$lib/stores/preferences.svelte';
 
 export const PROJECT_STORAGE_KEY = 'pdp.currentProject';
 
@@ -32,7 +33,7 @@ const DEFAULT_TRACKS: DubbingTrack[] = [
 		id: 'trk-dialogue',
 		name: 'Original Dialogue',
 		role: 'dialogue',
-		language: 'en',
+		language: 'zh',
 		muted: false,
 		solo: false,
 		locked: false,
@@ -69,7 +70,7 @@ export function createEmptyProject(
 	name = 'Untitled Dub Session',
 	opts?: { sourceLanguage?: string; targetLanguage?: string }
 ): DubbingProject {
-	const sourceLanguage = opts?.sourceLanguage ?? 'en';
+	const sourceLanguage = normalizeSourceLanguage(opts?.sourceLanguage ?? 'zh');
 	const targetLanguage = opts?.targetLanguage ?? 'km';
 	const dubLabel =
 		targetLanguage === 'km' ? 'Khmer' : targetLanguage === 'en' ? 'English' : targetLanguage.toUpperCase();
@@ -86,6 +87,7 @@ export function createEmptyProject(
 		id: uid('proj'),
 		name,
 		sourceLanguage,
+		sourceLanguageExplicit: true,
 		targetLanguage,
 		fps: 24,
 		durationMs: 60_000,
@@ -391,6 +393,36 @@ function normalizeSpeakerBank(raw: unknown): SpeakerVoiceProfile[] {
 	return out;
 }
 
+function cueLooksChinese(cues: SubtitleCue[]): boolean {
+	return cues.some((c) => /[\u4e00-\u9fff]/.test(`${c.source} ${c.translation}`));
+}
+
+function cueLooksEnglish(cues: SubtitleCue[]): boolean {
+	return cues.some((c) => {
+		const text = (c.source || c.translation || '').trim();
+		return /[A-Za-z]/.test(text) && !/[\u4e00-\u9fff]/.test(text);
+	});
+}
+
+/**
+ * Restore source language for loaded projects.
+ * Older files stored dummy `en` even though Extract always ran Chinese.
+ */
+export function migrateLoadedSourceLanguage(
+	rawSource: unknown,
+	cues: SubtitleCue[],
+	explicit: boolean
+): string {
+	if (explicit) {
+		return normalizeSourceLanguage(typeof rawSource === 'string' ? rawSource : 'zh');
+	}
+	if (cueLooksChinese(cues)) return 'zh';
+	if (cueLooksEnglish(cues)) return 'en';
+	const stored = typeof rawSource === 'string' ? rawSource.trim().toLowerCase() : '';
+	if (stored.startsWith('zh') || stored === 'chinese' || stored === 'china') return 'zh';
+	return 'zh';
+}
+
 /** Validate / normalize a persisted project payload. */
 export function parseProject(raw: unknown): DubbingProject | null {
 	if (!isRecord(raw)) return null;
@@ -422,11 +454,18 @@ export function parseProject(raw: unknown): DubbingProject | null {
 		: [];
 
 	const base = createEmptyProject(raw.name);
+	const sourceLanguageExplicit = raw.sourceLanguageExplicit === true;
+	const sourceLanguage = migrateLoadedSourceLanguage(
+		raw.sourceLanguage,
+		cues,
+		sourceLanguageExplicit
+	);
 	return {
 		...base,
 		id: raw.id,
 		name: raw.name,
-		sourceLanguage: typeof raw.sourceLanguage === 'string' ? raw.sourceLanguage : base.sourceLanguage,
+		sourceLanguage,
+		sourceLanguageExplicit: true,
 		targetLanguage: typeof raw.targetLanguage === 'string' ? raw.targetLanguage : base.targetLanguage,
 		fps: Number.isFinite(Number(raw.fps)) ? Number(raw.fps) : base.fps,
 		durationMs: Number.isFinite(Number(raw.durationMs))
@@ -437,7 +476,10 @@ export function parseProject(raw: unknown): DubbingProject | null {
 			: 1,
 		videoAssetId: typeof raw.videoAssetId === 'string' ? raw.videoAssetId : null,
 		assets,
-		tracks: Array.isArray(raw.tracks) && raw.tracks.length ? (raw.tracks as DubbingTrack[]) : base.tracks,
+		tracks: (Array.isArray(raw.tracks) && raw.tracks.length
+			? (raw.tracks as DubbingTrack[])
+			: base.tracks
+		).map((t) => (t.role === 'dialogue' ? { ...t, language: sourceLanguage } : t)),
 		cues,
 		subtitleStyle: normalizeSubtitleStyle(raw.subtitleStyle),
 		speakerBank: normalizeSpeakerBank(raw.speakerBank),

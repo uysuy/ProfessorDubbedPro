@@ -13,6 +13,8 @@
 	import { translationStore } from '$lib/stores/translation.svelte';
 	import {
 		preferencesStore,
+		languagePairLabel,
+		normalizeSourceLanguage,
 		TRANSLATION_QUALITY_OPTIONS,
 		type TranslationQuality
 	} from '$lib/stores/preferences.svelte';
@@ -39,6 +41,12 @@
 	);
 	const qualityLabel = $derived(
 		preferencesStore.translationQuality === 'high' ? 'High Quality' : 'Fast'
+	);
+	const translatePair = $derived(
+		languagePairLabel(projectStore.current.sourceLanguage, projectStore.current.targetLanguage)
+	);
+	const sourceLangName = $derived(
+		normalizeSourceLanguage(projectStore.current.sourceLanguage) === 'en' ? 'English' : 'Chinese'
 	);
 	const translatorEngine = $derived(translateProviderLabel(translationStore.provider));
 
@@ -369,7 +377,7 @@
 							Translating…
 						{:else}
 							<Languages class="size-3.5" />
-							Translate ZH → KM
+							Translate {translatePair}
 						{/if}
 					</Button>
 					{#if translationStore.isTranslating || translationStore.error}
@@ -394,7 +402,7 @@
 					{/if}
 					<p class="text-[10px] leading-snug text-muted-foreground">
 						Prefer Paste when you already have a Khmer script. Translate fills empty translation
-						cells from Chinese source.
+						cells from {sourceLangName} source.
 					</p>
 				</Tabs.Content>
 			</div>

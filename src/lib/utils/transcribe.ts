@@ -54,8 +54,8 @@ export type RunTranscriptionOptions = {
 };
 
 /**
- * Local ASR of the source video audio (FunASR SenseVoice for Chinese by default,
- * Whisper.cpp as fallback). Stages an in-memory File when no filesystem path is available.
+ * Local ASR of the source video audio (FunASR SenseVoice for Chinese, Whisper for
+ * English, Whisper.cpp as fallback). Stages an in-memory File when no filesystem path is available.
  */
 export async function runLocalTranscription(
 	opts: RunTranscriptionOptions

@@ -61,7 +61,8 @@ def clean_text(raw: str) -> str:
     text = text.replace("🎼", "").replace("🎵", "").replace("🎶", "")
     text = re.sub(r"\s+", " ", text).strip()
     text = text.strip(" \t.,，、；;：:·•")
-    text = fix_common_asr_mishears(text)
+    if re.search(r"[\u4e00-\u9fff]", text):
+        text = fix_common_asr_mishears(text)
     return text.strip()
 
 
@@ -204,7 +205,12 @@ def extract_segments(result) -> list[dict]:
     return out
 
 
-_SENTENCE_SPLIT = re.compile(r"(?<=[。！？；…!?])\s*")
+_SENTENCE_SPLIT = re.compile(r"(?<=[。！？；…!?.])\s*")
+_CLAUSE_SPLIT = re.compile(r"(?<=[。！？；…!?.,，、])\s*")
+
+
+def _split_parts(text: str, pattern: re.Pattern[str]) -> list[str]:
+    return [p.strip() for p in pattern.split(text) if p and p.strip()]
 
 
 def split_long_segments(segments: list[dict], max_chars: int = 42) -> list[dict]:
@@ -213,10 +219,14 @@ def split_long_segments(segments: list[dict], max_chars: int = 42) -> list[dict]
         text = seg["text"].strip()
         start = int(seg["start_ms"])
         end = int(seg["end_ms"])
-        if len(text) <= max_chars or end <= start:
+        duration = max(0, end - start)
+        # Songs / continuous singing often come back as one VAD chunk under 42
+        # Chinese characters. Split those long cues on lyric punctuation.
+        lyric_like = duration >= 3500
+        if (len(text) <= max_chars and not lyric_like) or end <= start:
             final.append({"start_ms": start, "end_ms": max(end, start + 200), "text": text})
             continue
-        parts = [p.strip() for p in _SENTENCE_SPLIT.split(text) if p and p.strip()]
+        parts = _split_parts(text, _CLAUSE_SPLIT if lyric_like else _SENTENCE_SPLIT)
         if len(parts) <= 1:
             parts = []
             buf = ""
@@ -272,8 +282,19 @@ def transcribe(wav: Path, language: str, model_name: str, device: str) -> dict:
     lang = (language or "zh").strip().lower()
     if lang in ("chinese", "zh-cn", "zh-hans", "cmn"):
         lang = "zh"
+    if lang in ("english", "en-us", "en-gb", "en-uk"):
+        lang = "en"
     if lang in ("auto", ""):
         lang = "zh"
+    is_english = lang == "en"
+
+    if is_english and (model_name or "").strip().lower() in (
+        "paraformer",
+        "paraformer-zh",
+        "seaco",
+    ):
+        model_name = "sensevoice"
+        model_id = resolve_model_id(model_name)
 
     is_sensevoice = "SenseVoice" in model_id or model_id.startswith("iic/SenseVoice")
     is_paraformer = "paraformer" in model_id.lower()
@@ -308,7 +329,12 @@ def transcribe(wav: Path, language: str, model_name: str, device: str) -> dict:
         else:
             raise
 
-    progress(30, "Running VAD + Chinese ASR on spoken audio…")
+    progress(
+        30,
+        "Running VAD + English ASR on spoken audio…"
+        if is_english
+        else "Running VAD + Chinese ASR on spoken audio…",
+    )
     gen_kwargs = {
         "input": str(wav),
         "cache": {},
@@ -321,7 +347,7 @@ def transcribe(wav: Path, language: str, model_name: str, device: str) -> dict:
     if is_sensevoice:
         gen_kwargs["language"] = lang
         gen_kwargs["ban_emo_unk"] = True
-    if is_paraformer:
+    if is_paraformer and not is_english:
         gen_kwargs["hotword"] = DEFAULT_HOTWORDS
     gen_kwargs = {k: v for k, v in gen_kwargs.items() if v is not None}
 
@@ -335,7 +361,7 @@ def transcribe(wav: Path, language: str, model_name: str, device: str) -> dict:
     progress(80, "Parsing timed segments…")
     segments = extract_segments(result)
     segments = merge_tiny_gaps(segments)
-    segments = split_long_segments(segments)
+    segments = split_long_segments(segments, max_chars=84 if is_english else 42)
     segments = [
         s
         for s in segments

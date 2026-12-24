@@ -1,10 +1,17 @@
 <script lang="ts">
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { Progress } from '$lib/components/ui/progress/index.js';
+	import * as Select from '$lib/components/ui/select/index.js';
 	import { projectStore } from '$lib/stores/project.svelte';
 	import { tempoStore } from '$lib/stores/tempo.svelte';
 	import { transcriptionStore } from '$lib/stores/transcription.svelte';
 	import { studioUi } from '$lib/stores/studio-ui.svelte';
+	import {
+		languageLabel,
+		normalizeSourceLanguage,
+		SOURCE_LANGUAGE_OPTIONS,
+		type SourceLanguageCode
+	} from '$lib/stores/preferences.svelte';
 	import VideoPreview from '$lib/components/studio/VideoPreview.svelte';
 	import {
 		ClipboardPaste,
@@ -20,6 +27,12 @@
 	let startHeight = 0;
 
 	const fitToDubPlan = $derived(tempoStore.fitToDubPlan);
+	const sourceLanguage = $derived(normalizeSourceLanguage(projectStore.current.sourceLanguage));
+
+	function onSourceLanguageChange(value: string | undefined) {
+		if (!value || !SOURCE_LANGUAGE_OPTIONS.some((o) => o.value === value)) return;
+		projectStore.setSourceLanguage(value as SourceLanguageCode);
+	}
 
 	function formatEstDuration(ms: number): string {
 		if (ms <= 0) return '—';
@@ -127,6 +140,31 @@
 				<span class="font-medium text-foreground/80">Extract → Paste → Generate → Align</span>
 				· Style / Import / Tempo live under the top menus.
 			</p>
+
+			<div class="flex min-w-0 flex-col gap-1">
+				<p class="text-[10px] font-medium tracking-[0.08em] text-muted-foreground uppercase">
+					Source voice
+				</p>
+				<Select.Root
+					type="single"
+					value={sourceLanguage}
+					onValueChange={onSourceLanguageChange}
+				>
+					<Select.Trigger id="pipeline-source-language" class="h-8 w-full">
+						{languageLabel(sourceLanguage)}
+					</Select.Trigger>
+					<Select.Content>
+						{#each SOURCE_LANGUAGE_OPTIONS as opt (opt.value)}
+							<Select.Item value={opt.value} label={opt.label}>
+								<span class="flex w-full items-center justify-between gap-3">
+									<span>{opt.label}</span>
+									<span class="text-[10px] text-muted-foreground">{opt.nativeLabel}</span>
+								</span>
+							</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
+			</div>
 
 			<div class="grid grid-cols-1 gap-1.5">
 				<Button

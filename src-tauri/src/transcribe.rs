@@ -1,4 +1,4 @@
-﻿//! Local auto-transcription: FunASR (Chinese default) + whisper.cpp fallback.
+﻿//! Local auto-transcription: FunASR (Chinese) / Whisper (English) + whisper.cpp fallback.
 //! Extracts 16 kHz mono WAV from the source video, then runs the selected ASR engine.
 
 use crate::export::{ffmpeg_fail_message, ffmpeg_path_arg, find_ffmpeg};
@@ -464,8 +464,12 @@ fn normalize_transcript_text(text: &str) -> String {
 fn is_sentence_break(ch: char) -> bool {
 	matches!(
 		ch,
-		'。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n' | '…'
+		'。' | '！' | '？' | '；' | '!' | '?' | ';' | '.' | '\n' | '…'
 	)
+}
+
+fn is_clause_break(ch: char) -> bool {
+	is_sentence_break(ch) || matches!(ch, '，' | '、' | ',')
 }
 
 /// Split a long Whisper chunk into subtitle-sized lines on sentence punctuation,
@@ -474,17 +478,25 @@ fn split_segment_by_sentences(
 	text: &str,
 	start_ms: u64,
 	end_ms: u64,
+	max_chars: usize,
 ) -> Vec<(u64, u64, String)> {
 	let trimmed = text.trim();
 	if trimmed.is_empty() {
 		return Vec::new();
 	}
 
+	let duration_ms = end_ms.saturating_sub(start_ms);
+	let lyric_like = duration_ms >= 3500;
 	let mut parts: Vec<String> = Vec::new();
 	let mut buf = String::new();
 	for ch in trimmed.chars() {
 		buf.push(ch);
-		if is_sentence_break(ch) {
+		let should_break = if lyric_like {
+			is_clause_break(ch)
+		} else {
+			is_sentence_break(ch)
+		};
+		if should_break {
 			let p = buf.trim().to_string();
 			if !p.is_empty() {
 				parts.push(p);
@@ -500,18 +512,17 @@ fn split_segment_by_sentences(
 	// Also split very long runs without punctuation (common with Chinese ASR).
 	let mut expanded: Vec<String> = Vec::new();
 	for part in parts {
-		const MAX_CHARS: usize = 42;
-		if part.chars().count() <= MAX_CHARS {
+		if part.chars().count() <= max_chars {
 			expanded.push(part);
 			continue;
 		}
 		let chars: Vec<char> = part.chars().collect();
 		let mut i = 0;
 		while i < chars.len() {
-			let mut end = (i + MAX_CHARS).min(chars.len());
+			let mut end = (i + max_chars).min(chars.len());
 			if end < chars.len() {
 				// Prefer breaking near a comma / enumeration mark when possible.
-				let window_start = i + MAX_CHARS / 2;
+				let window_start = i + max_chars / 2;
 				if let Some(rel) = chars[window_start..end]
 					.iter()
 					.rposition(|c| matches!(*c, '，' | ',' | '、' | ' '))
@@ -554,6 +565,31 @@ fn split_segment_by_sentences(
 	out
 }
 
+fn expand_asr_segments(segments: Vec<TranscriptSegment>, language: &str) -> Vec<TranscriptSegment> {
+	let max_chars = if is_english_language(language) { 84 } else { 42 };
+	let mut out = Vec::new();
+	for seg in segments {
+		let text = normalize_transcript_text(&seg.text);
+		if is_placeholder_transcript(&text) {
+			continue;
+		}
+		for (s, e, t) in
+			split_segment_by_sentences(&text, seg.start_ms, seg.end_ms.max(seg.start_ms + 200), max_chars)
+		{
+			let t = normalize_transcript_text(&t);
+			if is_placeholder_transcript(&t) {
+				continue;
+			}
+			out.push(TranscriptSegment {
+				start_ms: s,
+				end_ms: e.max(s + 120),
+				text: t,
+			});
+		}
+	}
+	out
+}
+
 fn push_expanded_segment(
 	segments: &mut Vec<TranscriptSegment>,
 	text: &str,
@@ -564,7 +600,7 @@ fn push_expanded_segment(
 	if is_placeholder_transcript(&text) {
 		return;
 	}
-	for (s, e, t) in split_segment_by_sentences(&text, start_ms, end_ms.max(start_ms + 200)) {
+	for (s, e, t) in split_segment_by_sentences(&text, start_ms, end_ms.max(start_ms + 200), 42) {
 		let t = normalize_transcript_text(&t);
 		if is_placeholder_transcript(&t) {
 			continue;
@@ -713,11 +749,16 @@ fn run_whisper_once(
 	}
 
 	let lang = if language.trim().is_empty() || language.trim().eq_ignore_ascii_case("auto") {
-		// Chinese→Khmer studio: auto-detect often stalls long-form seek after the
-		// first ~30s window. Prefer zh unless the caller forces another code.
+		// Auto-detect often stalls long-form seek after the first ~30s window.
+		// Prefer zh unless the caller forces another code.
 		"zh"
 	} else {
 		language.trim()
+	};
+	let prompt = if is_english_language(lang) {
+		"The following is spoken English dialogue."
+	} else {
+		"以下是普通话的句子。"
 	};
 
 	let threads = std::thread::available_parallelism()
@@ -752,7 +793,7 @@ fn run_whisper_once(
 		"-t".into(),
 		threads,
 		"--prompt".into(),
-		"以下是普通话的句子。".into(),
+		prompt.into(),
 	];
 	if offset_ms > 0 {
 		args.push("-ot".into());
@@ -1086,6 +1127,11 @@ fn is_chinese_language(language: &str) -> bool {
 		|| l.starts_with("zh-")
 }
 
+fn is_english_language(language: &str) -> bool {
+	let l = language.trim().to_ascii_lowercase();
+	l == "en" || l == "english" || l.starts_with("en-")
+}
+
 fn resolve_engine_preference(engine: &str, language: &str) -> String {
 	let e = engine.trim().to_ascii_lowercase();
 	match e.as_str() {
@@ -1137,7 +1183,19 @@ fn transcribe_blocking(
 	let mut segments: Vec<TranscriptSegment> = Vec::new();
 	let mut last_err: Option<String> = None;
 
-	let try_funasr = preferred == "funasr" || args.engine.trim().eq_ignore_ascii_case("auto");
+	let engine = args.engine.trim().to_ascii_lowercase();
+	let try_funasr = match engine.as_str() {
+		"whisper" => false,
+		"funasr" | "sensevoice" => true,
+		_ => preferred == "funasr",
+	};
+	let funasr_model = if is_english_language(&args.language)
+		&& args.funasr_model.to_ascii_lowercase().contains("paraformer")
+	{
+		"sensevoice"
+	} else {
+		args.funasr_model.as_str()
+	};
 	if try_funasr && crate::asr_funasr::funasr_available(app) {
 		emit_progress(app, "model", "Loading FunASR (SenseVoice)…", 20);
 		match crate::asr_funasr::run_funasr(
@@ -1145,11 +1203,11 @@ fn transcribe_blocking(
 			&wav,
 			&funasr_json,
 			&args.language,
-			&args.funasr_model,
+			funasr_model,
 			&cancel,
 		) {
 			Ok((segs, lang, model)) => {
-				segments = segs;
+				segments = expand_asr_segments(segs, &args.language);
 				detected = lang;
 				model_name = model;
 				used_engine = "funasr".into();

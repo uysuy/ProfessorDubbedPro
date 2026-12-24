@@ -5,7 +5,7 @@
 <h1 align="center">ProfessorDubbedPro</h1>
 
 <p align="center">
-  <strong>Free &amp; open-source desktop studio for Chinese → Khmer video dubbing</strong><br/>
+  <strong>Free &amp; open-source desktop studio for Chinese / English → Khmer video dubbing</strong><br/>
   Extract · Translate · Edge TTS · Timeline · Export — on your machine
 </p>
 
@@ -29,7 +29,7 @@
 
 ---
 
-Open a Chinese video, extract **spoken** dialogue, translate into natural Khmer, generate timed Edge-TTS voice, edit on a timeline, and export subtitles or subtitled video.
+Open a Chinese or English video, extract **spoken** dialogue, translate into natural Khmer, generate timed Edge-TTS voice, edit on a timeline, and export subtitles or subtitled video.
 
 > Built for creators, teachers, and small studios in Cambodia — and anyone who needs ZH→KM dubs — without expensive cloud suites.  
 > **Free for everyone.** Use it · share it · fork it · improve it.
@@ -42,8 +42,8 @@ Chinese short video and training content is everywhere, but **Khmer dubbing tool
 
 ProfessorDubbedPro keeps the core loop local:
 
-1. **Listen** — spoken audio (not burned-in AI captions) → Chinese script  
-2. **Translate** — spoken Khmer (Fast MT or High Quality LLM + slang glossary)  
+1. **Listen** — spoken audio (not burned-in AI captions) → Chinese or English script  
+2. **Translate** — spoken Khmer (Fast MT or High Quality LLM; Chinese slang glossary when the source is Chinese)  
 3. **Speak** — Edge Khmer voices, gently fitted to cue timing  
 4. **Ship** — edit · export SRT / soft subs / burn-in video  
 
@@ -71,9 +71,9 @@ Browse templates by category, edit properties in the right sidebar, preview on t
 
 ## Features
 
-- **Extract Subs** — local ASR from the audio track (FunASR SenseVoice for Chinese · Whisper.cpp fallback)
+- **Extract Subs** — local ASR from the audio track (FunASR SenseVoice for Chinese · Whisper for English · Whisper.cpp fallback)
 - **Import from Link** — paste a video / channel URL (yt-dlp); optional time range + softsubs / hardsub OCR; opens into the same studio timeline
-- **Translate ZH → KM** — Fast (Azure / Google) or High Quality (DeepSeek / Qwen / Gemini) with slang glossary
+- **Translate ZH / EN → KM** — Fast (Azure / Google) or High Quality (DeepSeek / Qwen / Gemini); Chinese slang glossary on the ZH path
 - **Paste Khmer script** — one line per cue; extra lines create new cues (skips auto-translate)
 - **Generate TTS** — Edge Read Aloud Khmer voices (default); optional **VoxCPM2** local engine for more natural KM (`pnpm voxcpm:setup`)
 - **Detect Speakers + Lock voice** — neural diarization (Speaker 1…N + gender), then lock each actor to a Khmer VoxCPM preset sample so Generate stays consistent
@@ -93,6 +93,7 @@ Browse templates by category, edit properties in the right sidebar, preview on t
 
 ### Unreleased
 
+- **English → Khmer** — Source Language option (Chinese remains default): Extract English speech with Whisper, then Fast / High Quality translate into Khmer
 - **Edge TTS** — restore online synthesis after Microsoft began rejecting the previous Read Aloud handshake
 - **Import from Link** — separate dialog (File → Import from Link…): paste video/channel URL or search name → yt-dlp download into app cache → optional start/end trim → soft/auto subs or hardsub OCR → opens in the existing studio timeline (subtitles, arrangement, Title Liver unchanged)
 - **Title Liver** — live title / lower-third templates (essentials, news, football, cinema), timeline track, right-sidebar properties, keyboard nudge/duplicate, and burned-in export that matches the studio graphic (PNG overlay)

@@ -10,6 +10,9 @@ export type AutoSaveIntervalSec = 60 | 75 | 90;
 /** Supported dub languages for now: Khmer + English. */
 export type DubLanguageCode = 'km' | 'en';
 
+/** Spoken source languages for Extract / Translate. */
+export type SourceLanguageCode = 'zh' | 'en';
+
 /** Fast = Google/Azure MT; High = LLM (DeepSeek / Qwen / Gemini). */
 export type TranslationQuality = 'fast' | 'high';
 
@@ -26,17 +29,19 @@ export type FunAsrModel = 'sensevoice' | 'fun-asr-nano' | 'paraformer';
 
 export type AppPreferences = {
 	defaultVoiceId: string;
+	/** Spoken source language — Chinese by default. */
+	defaultSourceLanguage: SourceLanguageCode;
 	/** Target (dub) language — Khmer by default. */
 	defaultLanguage: DubLanguageCode;
 	autoSaveIntervalSec: AutoSaveIntervalSec;
 	defaultExportMode: ExportMode;
-	/** Azure Translator key — when set, used for Chinese→Khmer; else Google. */
+	/** Azure Translator key — when set, used for source→Khmer; else Google. */
 	azureTranslatorKey: string;
 	/** Azure region (e.g. eastasia). Empty or "global" omits the region header. */
 	azureTranslatorRegion: string;
 	/** Translation mode — Fast by default. */
 	translationQuality: TranslationQuality;
-	/** LLM used for High Quality Chinese→Khmer. */
+	/** LLM used for High Quality translation into Khmer. */
 	llmTranslateProvider: LlmTranslateProvider;
 	/** API key for the selected LLM provider. */
 	llmTranslateApiKey: string;
@@ -65,6 +70,16 @@ export const LANGUAGE_OPTIONS: {
 }[] = [
 	{ value: 'km', label: 'Khmer', nativeLabel: 'ខ្មែរ' },
 	{ value: 'en', label: 'English', nativeLabel: 'English' }
+];
+
+export const SOURCE_LANGUAGE_OPTIONS: {
+	value: SourceLanguageCode;
+	label: string;
+	nativeLabel: string;
+	code: string;
+}[] = [
+	{ value: 'zh', label: 'Chinese', nativeLabel: '中文', code: 'ZH' },
+	{ value: 'en', label: 'English', nativeLabel: 'English', code: 'EN' }
 ];
 
 export const AUTOSAVE_INTERVAL_OPTIONS: { value: AutoSaveIntervalSec; label: string }[] = [
@@ -114,9 +129,9 @@ export const ASR_ENGINE_OPTIONS: {
 	label: string;
 	hint: string;
 }[] = [
-	{ value: 'auto', label: 'Auto', hint: 'FunASR for Chinese' },
+	{ value: 'auto', label: 'Auto', hint: 'FunASR for Chinese · Whisper for English' },
 	{ value: 'funasr', label: 'FunASR', hint: 'SenseVoice · best ZH' },
-	{ value: 'whisper', label: 'Whisper', hint: 'Fallback / offline ggml' }
+	{ value: 'whisper', label: 'Whisper', hint: 'English · fallback ggml' }
 ];
 
 export const FUNASR_MODEL_OPTIONS: {
@@ -144,6 +159,7 @@ export const TTS_ENGINE_OPTIONS: {
 
 const DEFAULTS: AppPreferences = {
 	defaultVoiceId: DEFAULT_EDGE_VOICE_ID,
+	defaultSourceLanguage: 'zh',
 	defaultLanguage: 'km',
 	autoSaveIntervalSec: 75,
 	defaultExportMode: 'videoBurnedIn',
@@ -166,6 +182,10 @@ function isExportMode(v: unknown): v is ExportMode {
 
 function isLanguage(v: unknown): v is DubLanguageCode {
 	return v === 'km' || v === 'en';
+}
+
+function isSourceLanguage(v: unknown): v is SourceLanguageCode {
+	return v === 'zh' || v === 'en';
 }
 
 function isInterval(v: unknown): v is AutoSaveIntervalSec {
@@ -204,6 +224,26 @@ export function normalizeDubLanguage(code: string | null | undefined): DubLangua
 	return DEFAULTS.defaultLanguage;
 }
 
+/** Normalize spoken source language. Unknown / empty codes stay Chinese. */
+export function normalizeSourceLanguage(code: string | null | undefined): SourceLanguageCode {
+	const c = (code ?? '').trim().toLowerCase();
+	if (c === 'en' || c.startsWith('en-') || c === 'english') return 'en';
+	return 'zh';
+}
+
+/** MT `from` code for the current source language. */
+export function translationFromLanguage(code: string | null | undefined): string {
+	return normalizeSourceLanguage(code) === 'en' ? 'en' : 'zh-Hans';
+}
+
+export function sourceLanguageCode(code: string | null | undefined): string {
+	return SOURCE_LANGUAGE_OPTIONS.find((o) => o.value === normalizeSourceLanguage(code))?.code ?? 'ZH';
+}
+
+export function languagePairLabel(source: string, target: string): string {
+	return `${sourceLanguageCode(source)} → ${normalizeDubLanguage(target).toUpperCase()}`;
+}
+
 function parsePreferences(raw: unknown): AppPreferences {
 	if (typeof raw !== 'object' || raw == null) return { ...DEFAULTS };
 	const o = raw as Record<string, unknown>;
@@ -213,6 +253,11 @@ function parsePreferences(raw: unknown): AppPreferences {
 				? o.defaultVoiceId
 				: DEFAULTS.defaultVoiceId
 		),
+		defaultSourceLanguage: isSourceLanguage(o.defaultSourceLanguage)
+			? o.defaultSourceLanguage
+			: normalizeSourceLanguage(
+					typeof o.defaultSourceLanguage === 'string' ? o.defaultSourceLanguage : null
+				),
 		defaultLanguage: isLanguage(o.defaultLanguage)
 			? o.defaultLanguage
 			: normalizeDubLanguage(typeof o.defaultLanguage === 'string' ? o.defaultLanguage : null),
@@ -297,11 +342,15 @@ function patch(partial: Partial<AppPreferences>) {
 export function languageLabel(code: string): string {
 	const c = (code ?? '').trim().toLowerCase();
 	if (c.startsWith('zh') || c === 'chinese' || c === 'china') return 'Chinese';
+	if (c === 'en' || c.startsWith('en-') || c === 'english') return 'English';
 	const normalized = normalizeDubLanguage(code);
 	return LANGUAGE_OPTIONS.find((o) => o.value === normalized)?.label ?? normalized.toUpperCase();
 }
 
 export function languageNativeLabel(code: string): string {
+	const c = (code ?? '').trim().toLowerCase();
+	if (c.startsWith('zh') || c === 'chinese' || c === 'china') return '中文';
+	if (c === 'en' || c.startsWith('en-') || c === 'english') return 'English';
 	const normalized = normalizeDubLanguage(code);
 	return (
 		LANGUAGE_OPTIONS.find((o) => o.value === normalized)?.nativeLabel ?? languageLabel(normalized)
@@ -319,6 +368,9 @@ export const preferencesStore = {
 	},
 	get defaultVoiceId() {
 		return prefs.defaultVoiceId;
+	},
+	get defaultSourceLanguage() {
+		return prefs.defaultSourceLanguage;
 	},
 	get defaultLanguage() {
 		return prefs.defaultLanguage;
@@ -366,6 +418,9 @@ export const preferencesStore = {
 		const next = migrateVoiceId(id);
 		if (!next) return;
 		patch({ defaultVoiceId: next });
+	},
+	setDefaultSourceLanguage(code: SourceLanguageCode) {
+		patch({ defaultSourceLanguage: normalizeSourceLanguage(code) });
 	},
 	setDefaultLanguage(code: DubLanguageCode) {
 		patch({ defaultLanguage: normalizeDubLanguage(code) });

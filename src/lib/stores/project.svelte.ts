@@ -28,7 +28,12 @@ import {
 	buildRecoveryDocument,
 	saveRecoveryToLocalStorage
 } from '$lib/utils/project-file';
-import { preferencesStore, languageLabel, normalizeDubLanguage } from '$lib/stores/preferences.svelte';
+import {
+	preferencesStore,
+	languageLabel,
+	normalizeDubLanguage,
+	normalizeSourceLanguage
+} from '$lib/stores/preferences.svelte';
 import { voicesStore } from '$lib/stores/voices.svelte';
 import { setVisualPlayheadMs } from '$lib/stores/playback-clock';
 import { getTtsEngine, getTtsEngineId } from '$lib/tts';
@@ -87,7 +92,7 @@ export const voices = new Proxy([] as VoiceProfile[], {
 
 function initialProject(): DubbingProject {
 	return createEmptyProject(undefined, {
-		sourceLanguage: 'en',
+		sourceLanguage: preferencesStore.defaultSourceLanguage,
 		targetLanguage: preferencesStore.defaultLanguage
 	});
 }
@@ -696,7 +701,7 @@ export const projectStore = {
 		const vaultBank = speakerBankFromVault();
 		project = {
 			...createEmptyProject(name, {
-				sourceLanguage: 'en',
+				sourceLanguage: preferencesStore.defaultSourceLanguage,
 				targetLanguage: preferencesStore.defaultLanguage
 			}),
 			speakerBank: vaultBank
@@ -1169,13 +1174,11 @@ export const projectStore = {
 		if (!segments.length) return 0;
 
 		const detected = (opts?.sourceLanguage ?? '').trim().toLowerCase();
-		const nextSource = detected.startsWith('km')
-			? 'km'
-			: detected.startsWith('en')
-				? 'en'
-				: detected.startsWith('zh') || detected === 'chinese' || detected === 'china'
-					? 'zh'
-					: project.sourceLanguage;
+		const nextSource = detected.startsWith('en')
+			? 'en'
+			: detected.startsWith('zh') || detected === 'chinese' || detected === 'china'
+				? 'zh'
+				: normalizeSourceLanguage(project.sourceLanguage);
 
 		const cues = segments
 			.map((seg) => {
@@ -1214,6 +1217,7 @@ export const projectStore = {
 		project = touch({
 			...project,
 			sourceLanguage: nextSource,
+			sourceLanguageExplicit: true,
 			cues,
 			mediaTempoFromSource: 1,
 			durationMs: Math.max(project.durationMs, maxEnd + 500),
@@ -1242,6 +1246,15 @@ export const projectStore = {
 		if (!parsed.length) return { count: 0, khmer: false };
 
 		const khmer = parsed.some((c) => textContainsKhmer(c.text));
+		const han = parsed.some((c) => /[\u4e00-\u9fff]/.test(c.text));
+		const latin = parsed.some((c) => /[A-Za-z]/.test(c.text) && !/[\u4e00-\u9fff]/.test(c.text));
+		const importedSource = khmer
+			? normalizeSourceLanguage(project.sourceLanguage)
+			: han
+				? 'zh'
+				: latin
+					? 'en'
+					: normalizeSourceLanguage(project.sourceLanguage);
 		const replace = opts?.replace !== false;
 
 		const mapped = parsed.map((seg) => {
@@ -1281,14 +1294,18 @@ export const projectStore = {
 
 		project = touch({
 			...project,
+			sourceLanguage: importedSource,
+			sourceLanguageExplicit: true,
 			targetLanguage: khmer ? 'km' : project.targetLanguage,
 			cues: nextCues,
 			mediaTempoFromSource: 1,
 			durationMs: Math.max(project.durationMs, maxEnd + 500),
 			assets: asset ? [asset, ...project.assets.filter((a) => a.kind !== 'subtitle' || a.name !== opts?.fileName)] : project.assets,
-			tracks: project.tracks.map((t) =>
-				t.role === 'dub' && khmer ? { ...t, language: 'km' } : t
-			)
+			tracks: project.tracks.map((t) => {
+				if (t.role === 'dialogue' && !khmer) return { ...t, language: importedSource };
+				if (t.role === 'dub' && khmer) return { ...t, language: 'km' };
+				return t;
+			})
 		});
 		ttsPeakCache.clear();
 		ttsWaveforms = {};
@@ -3669,6 +3686,21 @@ export const projectStore = {
 		});
 		ttsWaveforms = waveforms;
 		return { cues: cueCount, speakers: speakerCount };
+	},
+	/** Update spoken source language for Extract / Translate. */
+	setSourceLanguage(code: string) {
+		const next = normalizeSourceLanguage(code);
+		if (next === normalizeSourceLanguage(project.sourceLanguage) && project.sourceLanguageExplicit) {
+			return;
+		}
+		project = touch({
+			...project,
+			sourceLanguage: next,
+			sourceLanguageExplicit: true,
+			tracks: project.tracks.map((t) =>
+				t.role === 'dialogue' ? { ...t, language: next } : t
+			)
+		});
 	},
 	/** Update target dub language on the open project + dub track label. */
 	setTargetLanguage(code: string) {

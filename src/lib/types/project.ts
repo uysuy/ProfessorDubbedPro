@@ -232,6 +232,11 @@ export interface DubbingProject {
 	id: string;
 	name: string;
 	sourceLanguage: string;
+	/**
+	 * True after the user (or Extract / SRT import) chose a source language.
+	 * Legacy projects stored dummy `en` even though Extract was always Chinese.
+	 */
+	sourceLanguageExplicit?: boolean;
 	targetLanguage: string;
 	fps: number;
 	durationMs: number;

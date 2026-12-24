@@ -1,5 +1,9 @@
 import { projectStore } from '$lib/stores/project.svelte';
-import { preferencesStore } from '$lib/stores/preferences.svelte';
+import {
+	preferencesStore,
+	normalizeSourceLanguage,
+	translationFromLanguage
+} from '$lib/stores/preferences.svelte';
 import { dndStore } from '$lib/stores/dnd.svelte';
 import { textContainsKhmer } from '$lib/tts/edge-tts-script';
 import {
@@ -86,7 +90,7 @@ function applyOverwritePolicy(items: WorkItem[], singleLine: boolean): WorkItem[
 	const overwrite = window.confirm(
 		`${protectedCount} line(s) already have Khmer text.\n\n` +
 			'OK — overwrite those lines\n' +
-			'Cancel — keep existing Khmer and only fill empty / Chinese-only lines'
+			'Cancel — keep existing Khmer and only fill empty / untranslated lines'
 	);
 
 	if (overwrite) return items;
@@ -107,7 +111,7 @@ async function runTranslation(items: WorkItem[], label: string): Promise<number>
 	provider = null;
 
 	const quality = preferencesStore.translationQuality;
-	const from = projectStore.current.sourceLanguage || 'zh-Hans';
+	const from = translationFromLanguage(projectStore.current.sourceLanguage);
 	const azureKey = preferencesStore.azureTranslatorKey;
 	const azureRegion = preferencesStore.azureTranslatorRegion;
 	const llmProvider = preferencesStore.llmTranslateProvider;
@@ -165,8 +169,15 @@ async function runTranslation(items: WorkItem[], label: string): Promise<number>
 				const item = chunk[j]!;
 				const translated = String(result.translations[j] ?? '').trim();
 				if (!translated) continue;
-				// Never commit Chinese echo into the Khmer column.
+				// Never commit Chinese echo or untranslated English into the Khmer column.
 				if (isChineseNotKhmer(translated)) continue;
+				if (
+					normalizeSourceLanguage(projectStore.current.sourceLanguage) === 'en' &&
+					!textContainsKhmer(translated) &&
+					translated.toLowerCase() === item.text.trim().toLowerCase()
+				) {
+					continue;
+				}
 				projectStore.updateCue(item.id, { translation: translated, status: 'ready' });
 				done += 1;
 			}
@@ -218,7 +229,7 @@ async function translateCues(cues: SubtitleCue[], label: string, singleLine: boo
 
 	const collected = collectWork(cues);
 	if (!collected.length) {
-		error = 'No Chinese source text found to translate.';
+		error = 'No source text found to translate.';
 		dndStore.flash(error);
 		return 0;
 	}
@@ -230,7 +241,7 @@ async function translateCues(cues: SubtitleCue[], label: string, singleLine: boo
 }
 
 /**
- * Chinese → Khmer machine translation for subtitle cues.
+ * Source → Khmer machine translation for subtitle cues (Chinese or English).
  */
 export const translationStore = {
 	get isTranslating() {

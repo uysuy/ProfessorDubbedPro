@@ -191,15 +191,24 @@ pub fn run_funasr(
 
 	emit_progress(app, "funasr", "Starting FunASR (SenseVoice)…", 25);
 
-	let model = if model.trim().is_empty() {
+	let lang_raw = language.trim().to_ascii_lowercase();
+	let lang = if lang_raw.is_empty() {
+		"zh"
+	} else if lang_raw == "en" || lang_raw == "english" || lang_raw.starts_with("en-") {
+		"en"
+	} else {
+		language.trim()
+	};
+	let model_in = if model.trim().is_empty() {
 		"sensevoice"
 	} else {
 		model.trim()
 	};
-	let lang = if language.trim().is_empty() {
-		"zh"
+	// Paraformer-ZH is Mandarin-only; SenseVoice can transcribe English.
+	let model = if lang == "en" && model_in.to_ascii_lowercase().contains("paraformer") {
+		"sensevoice"
 	} else {
-		language.trim()
+		model_in
 	};
 
 	// Write FunASR stderr to a file (not a pipe). FunASR can dump multi-MB registry

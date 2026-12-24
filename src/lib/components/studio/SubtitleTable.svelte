@@ -24,8 +24,10 @@
 	import {
 		preferencesStore,
 		languageLabel,
+		languagePairLabel,
 		usesKhmerScript,
-		normalizeDubLanguage
+		normalizeDubLanguage,
+		normalizeSourceLanguage
 	} from '$lib/stores/preferences.svelte';
 	import { translationStore } from '$lib/stores/translation.svelte';
 	import {
@@ -57,6 +59,10 @@
 	const targetLang = $derived(normalizeDubLanguage(projectStore.current.targetLanguage));
 	const targetLangLabel = $derived(languageLabel(targetLang));
 	const translationUsesKhmer = $derived(usesKhmerScript(targetLang));
+	const sourceLang = $derived(normalizeSourceLanguage(projectStore.current.sourceLanguage));
+	const translatePair = $derived(
+		languagePairLabel(projectStore.current.sourceLanguage, projectStore.current.targetLanguage)
+	);
 
 	let flashIds = $state<Set<string>>(new Set());
 	let flashTimer: ReturnType<typeof setTimeout> | null = null;
@@ -663,7 +669,7 @@
 										</Button>
 									{/snippet}
 								</Tooltip.Trigger>
-								<Tooltip.Content sideOffset={6}>Translate ZH → KM</Tooltip.Content>
+								<Tooltip.Content sideOffset={6}>Translate {translatePair}</Tooltip.Content>
 							</Tooltip.Root>
 							<Tooltip.Root>
 								<Tooltip.Trigger class="inline-flex">
@@ -899,7 +905,7 @@
 										value={cue.source}
 										data-field="source"
 										class="dense-input text-sm"
-										lang={projectStore.current.sourceLanguage || 'zh'}
+										lang={sourceLang}
 										spellcheck={false}
 										autocomplete="off"
 										aria-label="Source text for cue {cue.index}"

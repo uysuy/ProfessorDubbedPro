@@ -1,11 +1,9 @@
 <script lang="ts">
 	import { projectStore } from '$lib/stores/project.svelte';
-	import { normalizeDubLanguage } from '$lib/stores/preferences.svelte';
+	import { normalizeDubLanguage, sourceLanguageCode } from '$lib/stores/preferences.svelte';
 	import { formatTimecode } from '$lib/utils/time';
 
-	const sourceCode = $derived(
-		(projectStore.current.sourceLanguage || 'en').toUpperCase().slice(0, 2)
-	);
+	const sourceCode = $derived(sourceLanguageCode(projectStore.current.sourceLanguage));
 	const targetCode = $derived(
 		normalizeDubLanguage(projectStore.current.targetLanguage).toUpperCase()
 	);

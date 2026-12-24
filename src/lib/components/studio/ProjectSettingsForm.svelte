@@ -8,7 +8,9 @@
 		preferencesStore,
 		languageLabel,
 		languageNativeLabel,
+		normalizeSourceLanguage,
 		LANGUAGE_OPTIONS,
+		SOURCE_LANGUAGE_OPTIONS,
 		AUTOSAVE_INTERVAL_OPTIONS,
 		EXPORT_MODE_OPTIONS,
 		TRANSLATION_QUALITY_OPTIONS,
@@ -19,6 +21,7 @@
 		TTS_ENGINE_OPTIONS,
 		type AutoSaveIntervalSec,
 		type DubLanguageCode,
+		type SourceLanguageCode,
 		type TranslationQuality,
 		type LlmTranslateProvider,
 		type WhisperModelSize,
@@ -34,6 +37,13 @@
 
 	const voiceName = $derived(voicesStore.displayName(preferencesStore.defaultVoiceId));
 	const langName = $derived(languageLabel(preferencesStore.defaultLanguage));
+	const sourceLangName = $derived(languageLabel(preferencesStore.defaultSourceLanguage));
+	const currentSourceLang = $derived(
+		normalizeSourceLanguage(projectStore.current.sourceLanguage)
+	);
+	const pairLabel = $derived(
+		`${currentSourceLang === 'en' ? 'EN' : 'ZH'} → ${preferencesStore.defaultLanguage.toUpperCase()}`
+	);
 	const intervalLabel = $derived(
 		AUTOSAVE_INTERVAL_OPTIONS.find((o) => o.value === preferencesStore.autoSaveIntervalSec)
 			?.label ?? `${preferencesStore.autoSaveIntervalSec}s`
@@ -86,6 +96,13 @@
 		const code = value as DubLanguageCode;
 		preferencesStore.setDefaultLanguage(code);
 		projectStore.setTargetLanguage(code);
+	}
+
+	function onSourceLanguageChange(value: string | undefined) {
+		if (!value || !SOURCE_LANGUAGE_OPTIONS.some((o) => o.value === value)) return;
+		const code = value as SourceLanguageCode;
+		preferencesStore.setDefaultSourceLanguage(code);
+		projectStore.setSourceLanguage(code);
 	}
 
 	function onIntervalChange(value: string | undefined) {
@@ -154,6 +171,40 @@
 	<section
 		class="flex min-w-0 flex-col gap-1.5 rounded-md border border-border/70 bg-muted/15 p-3 shadow-[var(--elevation-panel)]"
 	>
+		<Label class="text-xs" for="pref-source-language">Source Language</Label>
+		<Select.Root
+			type="single"
+			value={currentSourceLang}
+			onValueChange={onSourceLanguageChange}
+		>
+			<Select.Trigger id="pref-source-language" class="h-8 w-full">
+				<span class="flex min-w-0 items-center gap-2">
+					<span>{languageLabel(currentSourceLang)}</span>
+					<span class="text-[12px] text-muted-foreground"
+						>{languageNativeLabel(currentSourceLang)}</span
+					>
+				</span>
+			</Select.Trigger>
+			<Select.Content>
+				{#each SOURCE_LANGUAGE_OPTIONS as opt (opt.value)}
+					<Select.Item value={opt.value} label={opt.label}>
+						<span class="flex w-full items-center justify-between gap-3">
+							<span>{opt.label}</span>
+							<span class="text-[11px] text-muted-foreground">{opt.nativeLabel}</span>
+						</span>
+					</Select.Item>
+				{/each}
+			</Select.Content>
+		</Select.Root>
+		<p class="mt-auto text-[11px] leading-snug text-muted-foreground">
+			Video voice for Extract + Translate. Default for new projects:
+			<span class="text-foreground/80">{sourceLangName}</span>.
+		</p>
+	</section>
+
+	<section
+		class="flex min-w-0 flex-col gap-1.5 rounded-md border border-border/70 bg-muted/15 p-3 shadow-[var(--elevation-panel)]"
+	>
 		<Label class="text-xs" for="pref-language">Default Language</Label>
 		<Select.Root
 			type="single"
@@ -186,7 +237,7 @@
 			</Select.Content>
 		</Select.Root>
 		<p class="mt-auto text-[11px] leading-snug text-muted-foreground">
-			Dub target for ZH → KM projects (Khmer + English).
+			Dub target for {pairLabel} projects (Khmer + English).
 		</p>
 	</section>
 
@@ -257,7 +308,8 @@
 		</div>
 		<p class="text-[11px] leading-snug text-muted-foreground">
 			Extract Subs listens to the spoken audio track only (not burned-in AI captions). Chinese
-			default: FunASR SenseVoice. Setup once with
+			default: FunASR SenseVoice. English uses Whisper, or FunASR SenseVoice if you pick FunASR.
+			Setup FunASR once with
 			<span class="font-mono text-[10px]">pnpm funasr:setup</span>. For tougher Mandarin,
 			try Paraformer-ZH. Whisper stays as fallback.
 		</p>
@@ -476,8 +528,9 @@
 
 		<p class="text-[11px] leading-snug text-muted-foreground">
 			Active: <span class="text-foreground/85">{translatorHint}</span>. High Quality uses an expanded
-			ZH→KM slang glossary (relationship, sales, internet Mandarin) plus a post-check that blocks
-			known wrong senses. Fast mode expands slang before Azure/Google. Gemini defaults to
+			Chinese slang glossary when the source is Chinese, plus a post-check that blocks known
+			wrong senses. Fast mode expands Chinese slang before Azure/Google. English source is
+			translated directly. Gemini defaults to
 			<span class="font-mono text-[10px]">gemini-3.5-flash</span>
 			and auto-picks a model your API key can use (2.x IDs are often blocked for new keys).
 		</p>
