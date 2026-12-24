@@ -22,7 +22,7 @@ tauri-plugin-log = "2"
 tauri-plugin-dialog = "2.7.2"
 which = "8.0.5"
 tauri-plugin-fs = "2.5.1"
-msedge-tts = "0.4.0"
+msedge-tts = "0.4.1"
 uuid = { version = "1", features = ["v4"] }
 # rustls-tls alone can enable both aws-lc-rs and ring → CryptoProvider panic on TTS.
 # Use no-provider + install ring explicitly in lib.rs at startup.
