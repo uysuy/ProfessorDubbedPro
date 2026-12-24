@@ -93,6 +93,7 @@ Browse templates by category, edit properties in the right sidebar, preview on t
 
 ### Unreleased
 
+- **Edge TTS** — restore online synthesis after Microsoft began rejecting the previous Read Aloud handshake
 - **Import from Link** — separate dialog (File → Import from Link…): paste video/channel URL or search name → yt-dlp download into app cache → optional start/end trim → soft/auto subs or hardsub OCR → opens in the existing studio timeline (subtitles, arrangement, Title Liver unchanged)
 - **Title Liver** — live title / lower-third templates (essentials, news, football, cinema), timeline track, right-sidebar properties, keyboard nudge/duplicate, and burned-in export that matches the studio graphic (PNG overlay)
 

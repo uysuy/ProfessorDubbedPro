@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use crate::export::{ffmpeg_fail_message, ffmpeg_path_arg, find_ffmpeg};
 
@@ -113,9 +115,46 @@ fn map_network_error(err: &str) -> String {
 		return "No internet connection (Edge-TTS requires online access).".to_string();
 	}
 	if lower.contains("403") || lower.contains("forbidden") {
-		return "Edge-TTS was blocked by the server. Try again in a moment.".to_string();
+		return "Edge-TTS was rejected by the server. Check that this computer's date and time are correct, then try again.".to_string();
 	}
 	format!("Edge-TTS failed: {err}")
+}
+
+fn is_retryable_edge_error(err: &str) -> bool {
+	let lower = err.to_lowercase();
+	lower.contains("403")
+		|| lower.contains("forbidden")
+		|| lower.contains("timed out")
+		|| lower.contains("timeout")
+		|| lower.contains("connection reset")
+		|| lower.contains("connection closed")
+		|| lower.contains("broken pipe")
+		|| lower.contains("os error 10054")
+		|| lower.contains("unexpected eof")
+}
+
+/// Connect and synthesize, retrying short-lived handshake / network failures.
+fn synthesize_edge_audio(text: &str, config: &SpeechConfig) -> Result<Vec<u8>, String> {
+	const MAX_ATTEMPTS: u32 = 3;
+	let mut last_error = String::new();
+
+	for attempt in 1..=MAX_ATTEMPTS {
+		match connect() {
+			Ok(mut client) => match client.synthesize(text, config) {
+				Ok(audio) => return Ok(audio.audio_bytes),
+				Err(err) => last_error = err.to_string(),
+			},
+			Err(err) => last_error = err.to_string(),
+		}
+
+		if attempt < MAX_ATTEMPTS && is_retryable_edge_error(&last_error) {
+			thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+			continue;
+		}
+		break;
+	}
+
+	Err(map_network_error(&last_error))
 }
 
 fn contains_khmer(text: &str) -> bool {
@@ -281,12 +320,7 @@ fn synthesize_blocking(
 		volume: args.volume_percent.clamp(-50, 50),
 	};
 
-	let mut client = connect().map_err(|e| map_network_error(&e.to_string()))?;
-	let audio = client
-		.synthesize(&safe_text, &config)
-		.map_err(|e| map_network_error(&e.to_string()))?;
-
-	let bytes = audio.audio_bytes;
+	let bytes = synthesize_edge_audio(&safe_text, &config)?;
 	// Tiny payloads are effectively silent (headers only / near-empty frames).
 	if bytes.len() < 512 {
 		return Err(empty_audio_message(text, &voice_name));
